@@ -4,10 +4,10 @@ Connect Paseo Claude Code and Codex sessions to the official Anthropic and OpenA
 
 ## What it adds
 
-- Settings page under **Settings → Remote Sessions** (all remote features are off by default).
-- Agent header status pill and popover for Claude and Codex sessions.
-- Command Center actions to open a Claude Remote Control session, toggle Claude Remote Control on a live session, or generate a short-lived Codex Remote Control pairing code.
-- Launch wrappers for interactive Claude Code (`stream-json` `remote_control` + `--replay-user-messages`) and Codex (shared `codex app-server` daemon per canonical `CODEX_HOME`).
+- Settings page under **Settings → Remote Sessions** (all remote features are off by default, including Codex pairing).
+- Compact Remote Control icon badge on active workspace rows in the sidebar overview.
+- Command Center actions to open a Claude Remote Control session, toggle Claude Remote Control on a live session, or open plugin settings.
+- Launch wrappers for interactive Claude Code (`stream-json` `remote_control` + `--replay-user-messages` + live `rename_session` title sync) and Codex (shared `codex app-server` daemon per canonical `CODEX_HOME` + `thread/name/set` title sync).
 
 ## Requirements
 

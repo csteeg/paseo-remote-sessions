@@ -39,19 +39,32 @@ export default function contribute(server: PluginServerContext) {
     service.onAgentArchived(agent.id);
   });
 
-  server.handle(getStateRpc, async () => service.getSnapshot());
+  const removeTurnAfterHook = server.addHook("agent.turn.after", async ({ agent }, context) => {
+    service.onAgentTitleObserved(agent.id, agent.title, context);
+  });
 
-  server.handle(refreshStateRpc, async ({ agentId }) => service.refreshState(agentId));
+  server.handle(getStateRpc, async (_input, { paseo }) => {
+    service.attachPaseo(paseo);
+    return service.getSnapshot();
+  });
 
-  server.handle(setAgentRemoteControlRpc, async ({ agentId, enabled }, { paseo }) =>
-    service.setAgentRemoteControl(agentId, enabled, paseo),
-  );
+  server.handle(refreshStateRpc, async ({ agentId }, { paseo }) => {
+    service.attachPaseo(paseo);
+    return service.refreshState(agentId);
+  });
 
-  server.handle(startCodexPairingRpc, async ({ agentId, accountHome }) =>
-    service.startCodexPairing({ agentId, accountHome }),
-  );
+  server.handle(setAgentRemoteControlRpc, async ({ agentId, enabled }, { paseo }) => {
+    service.attachPaseo(paseo);
+    return service.setAgentRemoteControl(agentId, enabled, paseo);
+  });
 
-  server.handle(stateWatchSubscription, (_input, { push, signal }) => {
+  server.handle(startCodexPairingRpc, async ({ agentId, accountHome }, { paseo }) => {
+    service.attachPaseo(paseo);
+    return service.startCodexPairing({ agentId, accountHome });
+  });
+
+  server.handle(stateWatchSubscription, (_input, { paseo, push, signal }) => {
+    service.attachPaseo(paseo);
     void push(service.getSnapshot()).catch(() => undefined);
     const unsubscribe = service.subscribe(() => {
       if (!signal.aborted) {
@@ -66,6 +79,7 @@ export default function contribute(server: PluginServerContext) {
     removeOpenHook();
     removeCloseHook();
     removeArchiveHook();
+    removeTurnAfterHook();
     await service.stop();
   };
 }

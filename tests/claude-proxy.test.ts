@@ -201,6 +201,70 @@ describe("ClaudeRemoteControlProxy", () => {
     proxy.dispose();
   });
 
+  it("syncs initial and updated Paseo agent titles to Claude via remote_control name and rename_session", () => {
+    const toChild: string[] = [];
+    const toParent: string[] = [];
+
+    const proxy = new ClaudeRemoteControlProxy(
+      {
+        sendToChild: (line) => toChild.push(line),
+        sendToParent: (line) => toParent.push(line),
+        onStatus: () => undefined,
+      },
+      {
+        autoEnable: true,
+        initialTitle: "Initial Paseo Title",
+        idGenerator: () => "prs-rc-named-1",
+      },
+    );
+
+    proxy.handleParentLine(
+      JSON.stringify({
+        type: "control_request",
+        request_id: "init-1",
+        request: { subtype: "initialize" },
+      }),
+    );
+    proxy.handleChildLine(
+      JSON.stringify({
+        type: "control_response",
+        response: { subtype: "success", request_id: "init-1", response: {} },
+      }),
+    );
+
+    // Initial remote_control request includes the Paseo title as `name`
+    const rcReq = JSON.parse(toChild[1]!);
+    expect(rcReq.request).toEqual({
+      subtype: "remote_control",
+      enabled: true,
+      name: "Initial Paseo Title",
+    });
+
+    // Duplicate title is ignored
+    proxy.setSessionTitle("Initial Paseo Title");
+    expect(toChild).toHaveLength(2);
+
+    // Updated Paseo title triggers native rename_session control_request
+    proxy.setSessionTitle("Respond to greeting");
+    expect(toChild).toHaveLength(3);
+    const renameReq = JSON.parse(toChild[2]!);
+    expect(renameReq.type).toBe("control_request");
+    expect(renameReq.request).toEqual({
+      subtype: "rename_session",
+      title: "Respond to greeting",
+    });
+
+    // Response to wrapper-initiated rename_session is intercepted and NOT sent to Paseo
+    proxy.handleChildLine(
+      JSON.stringify({
+        type: "control_response",
+        response: { subtype: "success", request_id: renameReq.request_id },
+      }),
+    );
+    expect(toParent).toHaveLength(1); // Only init-1 response reached Paseo
+    proxy.dispose();
+  });
+
   it("deduplicates self-sent user replays while forwarding external remote prompts without echoing to stdin", () => {
     const toChild: string[] = [];
     const toParent: string[] = [];

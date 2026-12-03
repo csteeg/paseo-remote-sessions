@@ -222,6 +222,10 @@ export type ServerToWrapperMessage =
       enabled: boolean;
     }
   | {
+      type: "rename_session";
+      title: string;
+    }
+  | {
       type: "codex_ready";
       requestId: string;
       socketPath: string | null;

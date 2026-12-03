@@ -29,6 +29,7 @@ export type CodexPairingStatus = z.infer<typeof CodexPairingStatusSchema>;
 
 export const AgentRemoteStateSchema = z.object({
   agentId: z.string(),
+  workspaceId: z.string().nullable(),
   provider: RemoteProviderSchema,
   status: RemoteSessionStatusSchema,
   enabled: z.boolean(),

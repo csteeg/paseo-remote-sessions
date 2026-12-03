@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import type { RemoteSessionStatus } from "../../shared/model";
 import { UnixWebSocketClient } from "./codex-ws";
 import { JsonLineSplitter } from "./protocol";
@@ -91,6 +92,7 @@ export interface RunCodexBridgeOptions {
   args: readonly string[];
   socketPath: string | null;
   fallbackReason?: string | null;
+  initialTitle?: string | null;
   diagnostic?: boolean;
   onStatus: (update: {
     status: RemoteSessionStatus;
@@ -100,6 +102,9 @@ export interface RunCodexBridgeOptions {
     error: string | null;
   }) => void;
   onLog?: (level: "debug" | "info" | "warn" | "error", message: string) => void;
+  registerCommandHandler?: (
+    handler: (command: { type: "rename_session"; title: string }) => void,
+  ) => void;
 }
 
 export function spawnTransparentFallback(
@@ -217,6 +222,66 @@ export async function runCodexBridgeProcess(options: RunCodexBridgeOptions): Pro
   });
 
   const stdinSplitter = new JsonLineSplitter();
+  let activeThreadId: string | null = null;
+  let desiredTitle: string | null = options.initialTitle?.trim() || null;
+  let lastSentTitle: string | null = null;
+  const threadRequestIds = new Set<string>();
+  const pendingRenameIds = new Set<string>();
+
+  const maybeSyncCodexTitle = () => {
+    if (!activeThreadId || !desiredTitle || desiredTitle === lastSentTitle) return;
+    const reqId = `prs-rename-${randomUUID()}`;
+    pendingRenameIds.add(reqId);
+    lastSentTitle = desiredTitle;
+    if (options.diagnostic) {
+      options.onLog?.("debug", `Syncing Codex thread title (${reqId})`);
+    }
+    ws.sendText(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "thread/name/set",
+        params: {
+          threadId: activeThreadId,
+          name: desiredTitle,
+        },
+      }),
+    );
+  };
+
+  options.registerCommandHandler?.((command) => {
+    if (command.type === "rename_session") {
+      const next = command.title.trim();
+      if (!next) return;
+      desiredTitle = next;
+      maybeSyncCodexTitle();
+    }
+  });
+
+  const inspectOutgoingLine = (trimmed: string) => {
+    if (!trimmed.startsWith("{")) return;
+    try {
+      const msg = JSON.parse(trimmed) as {
+        id?: string | number;
+        method?: string;
+        params?: Record<string, unknown>;
+      };
+      if (msg.method === "thread/start" || msg.method === "thread/resume") {
+        if (msg.id !== undefined) {
+          threadRequestIds.add(String(msg.id));
+        }
+        const resumedId =
+          msg.method === "thread/resume" && typeof msg.params?.threadId === "string"
+            ? msg.params.threadId
+            : null;
+        if (resumedId) {
+          activeThreadId = resumedId;
+        }
+      }
+    } catch {
+      // ignore non-JSON
+    }
+  };
 
   return new Promise((resolve) => {
     let finished = false;
@@ -243,6 +308,32 @@ export async function runCodexBridgeProcess(options: RunCodexBridgeOptions): Pro
 
     ws.on("message", (text: string) => {
       if (finished || process.stdout.destroyed || !process.stdout.writable) return;
+      const trimmed = text.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          const msg = JSON.parse(trimmed) as {
+            id?: string | number;
+            result?: { thread?: { id?: string } };
+          };
+          if (msg.id !== undefined) {
+            const key = String(msg.id);
+            if (pendingRenameIds.has(key)) {
+              pendingRenameIds.delete(key);
+              return;
+            }
+            if (threadRequestIds.has(key)) {
+              threadRequestIds.delete(key);
+              const threadId = msg.result?.thread?.id;
+              if (typeof threadId === "string" && threadId.length > 0) {
+                activeThreadId = threadId;
+                maybeSyncCodexTitle();
+              }
+            }
+          }
+        } catch {
+          // forward verbatim on parse error
+        }
+      }
       // Preserve single newline-delimited JSON-RPC framing expected by Paseo's CodexAppServerClient.
       const normalized = text.endsWith("\n") ? text : `${text}\n`;
       process.stdout.write(normalized);
@@ -277,6 +368,7 @@ export async function runCodexBridgeProcess(options: RunCodexBridgeOptions): Pro
       for (const line of stdinSplitter.push(chunk)) {
         const trimmed = line.trim();
         if (!trimmed) continue;
+        inspectOutgoingLine(trimmed);
         ws.sendText(trimmed);
       }
     });
@@ -285,6 +377,7 @@ export async function runCodexBridgeProcess(options: RunCodexBridgeOptions): Pro
       for (const line of stdinSplitter.flush()) {
         const trimmed = line.trim();
         if (!trimmed) continue;
+        inspectOutgoingLine(trimmed);
         ws.sendText(trimmed);
       }
       ws.close(1000, "stdin closed");

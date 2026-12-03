@@ -254,8 +254,8 @@ async function main(): Promise<void> {
       onLog: log,
       registerCommandHandler(handler) {
         control.onMessage((message) => {
-          if (message.type === "set_remote_control") {
-            handler(message.enabled);
+          if (message.type === "set_remote_control" || message.type === "rename_session") {
+            handler(message);
           }
         });
       },
@@ -288,15 +288,22 @@ async function main(): Promise<void> {
     let fallbackReason = parsed.codexFallbackReason;
     let serverName: string | null = null;
     let environmentId: string | null = null;
+    let bufferedTitle: string | null = null;
 
     if (!socketPath && !fallbackReason && parsed.controlPipe) {
-      const prepResult = await requestCodexPrepare(control, {
-        agentId: parsed.agentId,
-        codexHome: home.accountHome,
-        codexSqliteHome: home.codexSqliteHome,
-        processBoundEnvKeys: collectProcessBoundCodexEnvKeys(),
-        args: parsed.targetArgs,
-      });
+      const prepResult = await requestCodexPrepare(
+        control,
+        {
+          agentId: parsed.agentId,
+          codexHome: home.accountHome,
+          codexSqliteHome: home.codexSqliteHome,
+          processBoundEnvKeys: collectProcessBoundCodexEnvKeys(),
+          args: parsed.targetArgs,
+        },
+        (title) => {
+          bufferedTitle = title;
+        },
+      );
       socketPath = prepResult.socketPath;
       fallbackReason = prepResult.fallbackReason;
       serverName = prepResult.serverName ?? null;
@@ -308,6 +315,7 @@ async function main(): Promise<void> {
       args: parsed.targetArgs,
       socketPath,
       fallbackReason,
+      initialTitle: bufferedTitle,
       diagnostic: parsed.diagnostic,
       onStatus(update) {
         control.send({
@@ -324,6 +332,13 @@ async function main(): Promise<void> {
         });
       },
       onLog: log,
+      registerCommandHandler(handler) {
+        control.onMessage((message) => {
+          if (message.type === "rename_session") {
+            handler(message);
+          }
+        });
+      },
     });
 
     control.send({
@@ -372,6 +387,7 @@ function requestCodexPrepare(
     processBoundEnvKeys: string[];
     args: string[];
   },
+  onTitle?: (title: string) => void,
 ): Promise<{
   socketPath: string | null;
   fallbackReason: string | null;
@@ -403,7 +419,9 @@ function requestCodexPrepare(
     }, 30_000);
 
     control.onMessage((message) => {
-      if (message.type === "codex_ready" && message.requestId === requestId) {
+      if (message.type === "rename_session") {
+        onTitle?.(message.title);
+      } else if (message.type === "codex_ready" && message.requestId === requestId) {
         done({
           socketPath: message.socketPath,
           fallbackReason: message.fallbackReason,

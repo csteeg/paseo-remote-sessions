@@ -117,6 +117,7 @@ export class RemoteSessionsService {
   private readonly agents = new Map<string, AgentRemoteState>();
   private readonly claudeAgentOverrides = new Map<string, boolean>();
   private readonly agentMetadataCache = new Map<string, Record<string, unknown>>();
+  private readonly agentTitles = new Map<string, string>();
   private readonly listeners = new Set<() => void>();
 
   private readonly controlServer: WrapperControlServer;
@@ -129,6 +130,9 @@ export class RemoteSessionsService {
   private wrapperScriptPath: string | null = null;
   private zeroSubDetected = false;
   private paseo: PluginHookContext["paseo"] | null = null;
+  private attachedPaseo: PluginHookContext["paseo"] | null = null;
+  private agentUpdateUnsub: (() => void) | null = null;
+  private agentListSubscriptionRelease: (() => Promise<void> | void) | null = null;
   private startPromise: Promise<void> | null = null;
 
   constructor(options: RemoteSessionsServiceOptions = {}) {
@@ -178,7 +182,78 @@ export class RemoteSessionsService {
   }
 
   async stop(): Promise<void> {
+    this.detachPaseoTitleWatcher();
     await this.controlServer.stop();
+  }
+
+  attachPaseo(paseo: PluginHookContext["paseo"]): void {
+    this.paseo = paseo;
+    if (this.attachedPaseo === paseo) return;
+    this.detachPaseoTitleWatcher();
+    this.attachedPaseo = paseo;
+
+    try {
+      this.agentUpdateUnsub = paseo.agents.subscribe((update) => {
+        if (update.kind === "upsert") {
+          this.onAgentTitleObserved(update.agent.id, update.agent.title ?? null);
+        }
+      });
+    } catch {
+      this.agentUpdateUnsub = null;
+    }
+
+    // Request the daemon to stream live agent_update events (including async title generation & renames).
+    void paseo.agents
+      .list({ subscribe: {} })
+      .then((result) => {
+        if (this.attachedPaseo !== paseo) {
+          void result.subscription.release();
+          return;
+        }
+        for (const entry of result.entries) {
+          if (entry.agent.title) {
+            this.onAgentTitleObserved(entry.agent.id, entry.agent.title);
+          }
+        }
+        this.agentListSubscriptionRelease = () => result.subscription.release();
+      })
+      .catch(() => undefined);
+  }
+
+  onAgentTitleObserved(
+    agentId: string,
+    rawTitle: string | null | undefined,
+    context?: Pick<PluginHookContext, "paseo">,
+  ): void {
+    if (context?.paseo) {
+      this.attachPaseo(context.paseo);
+    }
+    const title = typeof rawTitle === "string" ? rawTitle.trim() : "";
+    if (!title) return;
+    if (this.agentTitles.get(agentId) === title) return;
+    this.agentTitles.set(agentId, title);
+    if (this.controlServer.hasConnectedAgent(agentId)) {
+      this.controlServer.sendToAgent(agentId, {
+        type: "rename_session",
+        title,
+      });
+    }
+  }
+
+  private detachPaseoTitleWatcher(): void {
+    this.attachedPaseo = null;
+    try {
+      this.agentUpdateUnsub?.();
+    } catch {
+      // ignore
+    }
+    this.agentUpdateUnsub = null;
+    try {
+      void this.agentListSubscriptionRelease?.();
+    } catch {
+      // ignore
+    }
+    this.agentListSubscriptionRelease = null;
   }
 
   getControlPipePath(): string {
@@ -230,7 +305,11 @@ export class RemoteSessionsService {
     context?: Pick<PluginHookContext, "paseo">,
   ): Promise<PluginSessionOpenRequest | undefined> {
     if (context?.paseo) {
-      this.paseo = context.paseo;
+      this.attachPaseo(context.paseo);
+    }
+
+    if (request.title && request.title.trim().length > 0) {
+      this.agentTitles.set(request.agentId, request.title.trim());
     }
 
     if (request.provider !== "claude" && request.provider !== "codex") {
@@ -274,6 +353,7 @@ export class RemoteSessionsService {
     if (!this.nodePath || !this.wrapperScriptPath) {
       this.setAgentState(
         this.createBaseAgentState(request.agentId, request.provider, {
+          workspaceId: request.workspaceId ?? null,
           status: "unsupported",
           enabled: false,
           canToggle: false,
@@ -295,6 +375,7 @@ export class RemoteSessionsService {
       this.log("warn", `[${request.agentId}] ${warning}`);
       this.setAgentState(
         this.createBaseAgentState(request.agentId, request.provider, {
+          workspaceId: request.workspaceId ?? null,
           status: "unsupported",
           enabled: false,
           canToggle: false,
@@ -309,6 +390,7 @@ export class RemoteSessionsService {
       (this.claudeAgentOverrides.get(request.agentId) ?? this.settings.claudeAutoEnable);
 
     const initialState = this.createBaseAgentState(request.agentId, request.provider, {
+      workspaceId: request.workspaceId ?? null,
       status: isClaude ? (autoEnableClaude ? "connecting" : "disabled") : "connecting",
       enabled: isClaude ? autoEnableClaude : true,
       canToggle: isClaude,
@@ -351,6 +433,7 @@ export class RemoteSessionsService {
     this.codexDaemon.detachAgent(agentId);
     this.claudeAgentOverrides.delete(agentId);
     this.agentMetadataCache.delete(agentId);
+    this.agentTitles.delete(agentId);
     if (this.agents.delete(agentId)) {
       this.notifyListeners();
     }
@@ -530,6 +613,11 @@ export class RemoteSessionsService {
         canToggle: message.provider === "claude",
       });
       this.setAgentState(next);
+
+      const knownTitle = this.agentTitles.get(message.agentId);
+      if (knownTitle) {
+        reply({ type: "rename_session", title: knownTitle });
+      }
       return;
     }
 
@@ -706,6 +794,7 @@ export class RemoteSessionsService {
   ): AgentRemoteState {
     return {
       agentId,
+      workspaceId: null,
       provider,
       status: "disabled",
       enabled: false,

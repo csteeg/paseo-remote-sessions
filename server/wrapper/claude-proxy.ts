@@ -21,9 +21,14 @@ export interface ClaudeProxyCallbacks {
 
 export interface ClaudeProxyOptions {
   autoEnable: boolean;
+  initialTitle?: string | null;
   requestTimeoutMs?: number;
   idGenerator?: () => string;
 }
+
+export type ClaudeWrapperCommand =
+  | { type: "set_remote_control"; enabled: boolean }
+  | { type: "rename_session"; title: string };
 
 interface PendingRemoteControlRequest {
   enabled: boolean;
@@ -88,8 +93,11 @@ export class ClaudeRemoteControlProxy {
   private initializeRequestIds = new Set<string>();
   private sdkInitialized = false;
   private desiredEnabled: boolean;
+  private currentTitle: string | null = null;
+  private lastSentTitle: string | null = null;
 
   private readonly pendingRequests = new Map<string, PendingRemoteControlRequest>();
+  private readonly pendingRenameRequests = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly timedOutRequestIds = new Set<string>();
   private readonly sentUserMessageUuids = new Set<string>();
 
@@ -98,6 +106,7 @@ export class ClaudeRemoteControlProxy {
   constructor(callbacks: ClaudeProxyCallbacks, options: ClaudeProxyOptions) {
     this.callbacks = callbacks;
     this.desiredEnabled = options.autoEnable;
+    this.currentTitle = readNonEmptyString(options.initialTitle);
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.idGenerator = options.idGenerator ?? (() => `prs-rc-${randomUUID()}`);
     this.state = {
@@ -168,6 +177,8 @@ export class ClaudeRemoteControlProxy {
           this.callbacks.onLog?.("debug", "Claude SDK initialized");
           if (this.desiredEnabled) {
             this.sendRemoteControlRequest(true);
+          } else if (this.currentTitle && this.currentTitle !== this.lastSentTitle) {
+            this.sendRenameSessionRequest(this.currentTitle);
           }
         }
       }
@@ -209,11 +220,52 @@ export class ClaudeRemoteControlProxy {
     this.sendRemoteControlRequest(enabled);
   }
 
+  /**
+   * Synchronize the Paseo agent title to Claude Code so Remote Control shows the same title.
+   */
+  setSessionTitle(rawTitle: string): void {
+    const title = readNonEmptyString(rawTitle);
+    if (!title) return;
+    this.currentTitle = title;
+    if (!this.sdkInitialized) return;
+    if (title === this.lastSentTitle) return;
+    this.sendRenameSessionRequest(title);
+  }
+
   dispose(): void {
     for (const pending of this.pendingRequests.values()) {
       clearTimeout(pending.timer);
     }
     this.pendingRequests.clear();
+    for (const timer of this.pendingRenameRequests.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingRenameRequests.clear();
+  }
+
+  private sendRenameSessionRequest(title: string): void {
+    const requestId = `prs-rename-${randomUUID()}`;
+    const timer = setTimeout(() => {
+      if (!this.pendingRenameRequests.has(requestId)) return;
+      this.pendingRenameRequests.delete(requestId);
+      this.timedOutRequestIds.add(requestId);
+      this.callbacks.onLog?.("debug", `Timed out syncing Claude session title (${requestId})`);
+    }, this.requestTimeoutMs);
+    timer.unref?.();
+
+    this.pendingRenameRequests.set(requestId, timer);
+    this.lastSentTitle = title;
+
+    const payload = JSON.stringify({
+      type: "control_request",
+      request_id: requestId,
+      request: {
+        subtype: "rename_session",
+        title,
+      },
+    });
+    this.callbacks.onLog?.("debug", `Syncing Claude session title (${requestId})`);
+    this.callbacks.sendToChild(payload);
   }
 
   private sendRemoteControlRequest(enabled: boolean): void {
@@ -246,14 +298,19 @@ export class ClaudeRemoteControlProxy {
       });
     }
 
-    // Intentionally omit `name` so Claude Code determines the session name automatically.
+    const requestBody: Record<string, unknown> = {
+      subtype: "remote_control",
+      enabled,
+    };
+    if (enabled && this.currentTitle) {
+      requestBody.name = this.currentTitle;
+      this.lastSentTitle = this.currentTitle;
+    }
+
     const payload = JSON.stringify({
       type: "control_request",
       request_id: requestId,
-      request: {
-        subtype: "remote_control",
-        enabled,
-      },
+      request: requestBody,
     });
     this.callbacks.onLog?.("debug", `Sending remote_control enabled=${enabled} (${requestId})`);
     this.callbacks.sendToChild(payload);
@@ -266,6 +323,23 @@ export class ClaudeRemoteControlProxy {
     if (this.timedOutRequestIds.has(requestId)) {
       this.timedOutRequestIds.delete(requestId);
       this.callbacks.onLog?.("debug", `Swallowed late response for timed-out request ${requestId}`);
+      return true;
+    }
+
+    const pendingRenameTimer = this.pendingRenameRequests.get(requestId);
+    if (pendingRenameTimer) {
+      this.pendingRenameRequests.delete(requestId);
+      clearTimeout(pendingRenameTimer);
+      const subtype = readNonEmptyString(response.subtype);
+      if (subtype !== "success") {
+        const rawError =
+          readNonEmptyString(response.error) ??
+          (isRecord(response.error) ? readNonEmptyString(response.error.message) : null) ??
+          "unknown error";
+        this.callbacks.onLog?.("debug", `Claude session rename ignored: ${rawError}`);
+      } else {
+        this.callbacks.onLog?.("debug", "Synced Claude session title");
+      }
       return true;
     }
 
@@ -380,10 +454,11 @@ export interface RunClaudeProxyOptions {
   command: string;
   args: readonly string[];
   autoEnable: boolean;
+  initialTitle?: string | null;
   diagnostic?: boolean;
   onStatus: (update: ClaudeRemoteControlUpdate) => void;
   onLog?: (level: "debug" | "info" | "warn" | "error", message: string) => void;
-  registerCommandHandler: (handler: (enabled: boolean) => void) => void;
+  registerCommandHandler: (handler: (command: ClaudeWrapperCommand) => void) => void;
 }
 
 export function runClaudeWrappedProcess(options: RunClaudeProxyOptions): Promise<{
@@ -423,11 +498,15 @@ export function runClaudeWrappedProcess(options: RunClaudeProxyOptions): Promise
       onStatus: options.onStatus,
       onLog: options.onLog,
     },
-    { autoEnable: options.autoEnable },
+    { autoEnable: options.autoEnable, initialTitle: options.initialTitle },
   );
 
-  options.registerCommandHandler((enabled) => {
-    proxy.setRemoteControlEnabled(enabled);
+  options.registerCommandHandler((command) => {
+    if (command.type === "set_remote_control") {
+      proxy.setRemoteControlEnabled(command.enabled);
+    } else if (command.type === "rename_session") {
+      proxy.setSessionTitle(command.title);
+    }
   });
 
   child.stdin.on("error", () => {

@@ -386,5 +386,65 @@ describe("RemoteSessionsService hooks and ZeroSub compatibility", () => {
     );
     expect(service.getSnapshot().agents["agent-failover"]?.accountLabel).toBe("Account B");
     expect(service.getSnapshot().agents["agent-failover"]?.status).toBe("connecting");
+    expect(service.getSnapshot().agents["agent-failover"]?.workspaceId).toBe("ws-1");
+  });
+});
+
+describe("Workspace row badge state selection", () => {
+  it("picks connected > connecting > error icon tones per workspace", async () => {
+    const { selectWorkspaceBadgeState } = await import("../client/workspace-badge");
+    const base = {
+      provider: "claude" as const,
+      enabled: true,
+      canToggle: true,
+      sessionUrl: null,
+      connectUrl: null,
+      bridgeSessionId: null,
+      accountLabel: null,
+      accountHome: null,
+      codexSocketPath: null,
+      codexServerName: null,
+      codexEnvironmentId: null,
+      codexSharedDaemonActive: false,
+      pairingStatus: null,
+      error: null,
+      updatedAt: "2026-12-03T00:00:00Z",
+    };
+
+    expect(selectWorkspaceBadgeState({}, "ws-1")).toBeNull();
+    expect(
+      selectWorkspaceBadgeState(
+        {
+          a1: { ...base, agentId: "a1", workspaceId: "ws-1", status: "disabled" },
+          a2: { ...base, agentId: "a2", workspaceId: "ws-2", status: "connected" },
+        },
+        "ws-1",
+      ),
+    ).toBeNull();
+    expect(
+      selectWorkspaceBadgeState(
+        {
+          a1: { ...base, agentId: "a1", workspaceId: "ws-1", status: "error" },
+          a2: { ...base, agentId: "a2", workspaceId: "ws-1", status: "connected" },
+        },
+        "ws-1",
+      )?.tone,
+    ).toBe("success");
+    expect(
+      selectWorkspaceBadgeState(
+        {
+          a1: { ...base, agentId: "a1", workspaceId: "ws-1", status: "connecting" },
+        },
+        "ws-1",
+      )?.tone,
+    ).toBe("info");
+    expect(
+      selectWorkspaceBadgeState(
+        {
+          a1: { ...base, agentId: "a1", workspaceId: "ws-1", status: "error" },
+        },
+        "ws-1",
+      )?.tone,
+    ).toBe("danger");
   });
 });

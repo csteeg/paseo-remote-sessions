@@ -1,9 +1,9 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { setAgentRemoteControlRpc } from "./shared/rpc";
-import { contributeRemotePills } from "./client/pills";
 import { RemoteSessionsSettingsScreen } from "./client/settings-screen";
 import { createRemoteSessionsStore } from "./client/store";
 import { openExternal } from "./client/web";
+import { createWorkspaceRowBadgeComponent } from "./client/workspace-badge";
 
 export default function contribute(client: PluginClientContext) {
   const store = createRemoteSessionsStore(client);
@@ -20,7 +20,15 @@ export default function contribute(client: PluginClientContext) {
     Component: (props) => <RemoteSessionsSettingsScreen {...props} store={store} />,
   });
 
-  const removePills = contributeRemotePills(client, store, openSettings);
+  const removeWorkspaceBadge =
+    typeof client.addWorkspaceRowBadgeItem === "function"
+      ? client.addWorkspaceRowBadgeItem({
+          id: "remote-control",
+          title: "Remote Control",
+          icon: "Radio",
+          Component: createWorkspaceRowBadgeComponent(store),
+        })
+      : () => {};
 
   const removeOpenSettingsCommand = client.addCommandCenterItem({
     id: "open-settings",
@@ -61,7 +69,7 @@ export default function contribute(client: PluginClientContext) {
     removeOpenInClaudeCommand();
     removeToggleClaudeCommand();
     removeOpenSettingsCommand();
-    removePills();
+    removeWorkspaceBadge();
     removeSettings();
     store.stop();
   };
