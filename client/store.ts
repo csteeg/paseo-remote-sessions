@@ -15,6 +15,12 @@ const EMPTY_SNAPSHOT: RemoteSessionsSnapshot = {
   settings: DEFAULT_REMOTE_SESSIONS_SETTINGS,
   agents: {},
   codexDaemons: {},
+  lastImport: {
+    lastImportAt: null,
+    importedCount: 0,
+    skippedActiveExternalCount: 0,
+    error: null,
+  },
   zeroSubDetected: false,
   nodeAvailable: true,
   nodeError: null,

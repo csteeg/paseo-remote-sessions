@@ -6,6 +6,7 @@ export const RemoteSessionsSettingsSchema = z.object({
   claudeAutoEnable: z.boolean().default(false),
   codexRemoteControlEnabled: z.boolean().default(false),
   codexSharedDaemonEnabled: z.boolean().default(false),
+  importRemoteSessions: z.boolean().default(false),
   diagnosticLogging: z.boolean().default(false),
 });
 

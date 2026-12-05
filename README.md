@@ -80,13 +80,14 @@ Open **Settings → Remote Sessions** in Paseo. All remote capabilities default 
 | `claudeAutoEnable` | `false` | Automatically enables Claude Remote Control when an interactive Claude session starts. When `false`, you can still toggle it per agent from the agent header pill or Command Center. |
 | `codexRemoteControlEnabled` | `false` | Enables Codex Remote Control on the shared Codex App Server daemon (`codex remote-control start --json`). |
 | `codexSharedDaemonEnabled` | `false` | Connects Paseo Codex agents to one shared Codex App Server daemon per canonical `CODEX_HOME`. |
+| `importRemoteSessions` | `false` | Automatically imports existing Claude Remote Control transcripts and shared Codex daemon remote threads on this host (starting the shared Codex daemon first when `codexSharedDaemonEnabled` or `codexRemoteControlEnabled` is on) as normal Paseo chats with the Remote icon badge. |
 | `diagnosticLogging` | `false` | Emits concise technical lifecycle events to `paseo plugin logs paseo-remote-sessions` (never tokens, pairing codes, or conversation text). |
 
 ## UI & Per-Agent Controls
 
-- **Sidebar overview icon (`WorkspaceRowBadge`)**: Displays a compact `Radio` icon badge on workspace rows in the sidebar overview when a Remote Control session is connected (green), connecting (blue), or in error state (red), with no composer pill clutter.
-- **Command Center**: Search for `Remote Sessions: Open in Claude`, `Remote Sessions: Toggle Claude Remote Control`, or `Remote Sessions: Settings`.
-- **Settings → Remote Sessions**: Configure Claude and Codex flags, inspect shared Codex daemon status per account, and generate short-lived Codex Remote Control pairing codes.
+- **Sidebar overview icon (`WorkspaceRowBadge`)**: Displays a compact `Radio` icon badge on workspace rows in the sidebar overview when a Remote Control session is connected (green), connecting (blue), in error state (red), or an imported/inactive remote session (muted), with no composer pill clutter.
+- **Command Center**: Search for `Remote Sessions: Open in Claude`, `Remote Sessions: Toggle Claude Remote Control`, `Remote Sessions: Import Remote Sessions`, or `Remote Sessions: Settings`.
+- **Settings → Remote Sessions**: Configure Claude and Codex flags, enable automatic `Import remote sessions` (or run `Import now`), inspect shared Codex daemon status per account, and generate short-lived Codex Remote Control pairing codes.
 - **Automatic title sync**: Paseo agent titles (both initial/auto-generated titles and manual renames) are synced live to Claude (`remote_control` `name` + `rename_session`) and Codex (`thread/name/set`). Note: Paseo's public plugin `PaseoAgentHandle` does not currently expose a `setTitle` method, so renaming a session inside Claude Web/Mobile is not yet synced back into Paseo.
 
 ## ZeroSub Compatibility & Upstream Isolation Patch

@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   getStateRpc,
+  importRemoteSessionsRpc,
   refreshStateRpc,
   setAgentRemoteControlRpc,
   startCodexPairingRpc,
@@ -61,6 +62,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(startCodexPairingRpc, async ({ agentId, accountHome }, { paseo }) => {
     service.attachPaseo(paseo);
     return service.startCodexPairing({ agentId, accountHome });
+  });
+
+  server.handle(importRemoteSessionsRpc, async (_input, { paseo }) => {
+    service.attachPaseo(paseo);
+    return service.importRemoteSessionsNow(paseo);
   });
 
   server.handle(stateWatchSubscription, (_input, { paseo, push, signal }) => {

@@ -33,6 +33,7 @@ export const AgentRemoteStateSchema = z.object({
   provider: RemoteProviderSchema,
   status: RemoteSessionStatusSchema,
   enabled: z.boolean(),
+  isRemoteSession: z.boolean().default(false),
   canToggle: z.boolean(),
   sessionUrl: z.string().nullable(),
   connectUrl: z.string().nullable(),
@@ -49,6 +50,15 @@ export const AgentRemoteStateSchema = z.object({
 });
 
 export type AgentRemoteState = z.infer<typeof AgentRemoteStateSchema>;
+
+export const RemoteImportSummarySchema = z.object({
+  lastImportAt: z.string().nullable(),
+  importedCount: z.number().int().nonnegative(),
+  skippedActiveExternalCount: z.number().int().nonnegative(),
+  error: z.string().nullable(),
+});
+
+export type RemoteImportSummary = z.infer<typeof RemoteImportSummarySchema>;
 
 export const CodexDaemonAccountStateSchema = z.object({
   accountKey: z.string(),
@@ -77,6 +87,7 @@ export const RemoteSessionsSnapshotSchema = z.object({
   settings: RemoteSessionsSettingsSchema,
   agents: z.record(z.string(), AgentRemoteStateSchema),
   codexDaemons: z.record(z.string(), CodexDaemonAccountStateSchema),
+  lastImport: RemoteImportSummarySchema,
   zeroSubDetected: z.boolean(),
   nodeAvailable: z.boolean(),
   nodeError: z.string().nullable(),

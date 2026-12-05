@@ -46,6 +46,19 @@ export const startCodexPairingRpc = defineRpc({
   }),
 });
 
+export const importRemoteSessionsRpc = defineRpc({
+  name: "remote_sessions.import.run",
+  input: z.object({}).default({}),
+  output: z.object({
+    ok: z.boolean(),
+    importedCount: z.number().int().nonnegative(),
+    skippedActiveExternalCount: z.number().int().nonnegative(),
+    importedAgentIds: z.array(z.string()),
+    message: z.string().nullable(),
+    snapshot: RemoteSessionsSnapshotSchema,
+  }),
+});
+
 export const stateWatchSubscription = defineSubscription({
   name: "remote_sessions.state.watch",
   input: z.object({}).default({}),

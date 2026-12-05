@@ -1,15 +1,16 @@
 import { useSyncExternalStore } from "react";
 import type { PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
-import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
+import { WorkspaceRowBadge, type WorkspaceRowBadgeTone } from "@getpaseo/plugin/client/ui";
 import type { AgentRemoteState } from "../shared/model";
 import type { RemoteSessionsStore } from "./store";
 
 export function selectWorkspaceBadgeState(
   agents: Readonly<Record<string, AgentRemoteState>>,
   workspaceId: string,
-): { tone: "success" | "info" | "danger"; accessibilityLabel: string } | null {
+): { tone: WorkspaceRowBadgeTone; accessibilityLabel: string } | null {
   let hasConnecting = false;
   let hasError = false;
+  let hasDisconnectedRemote = false;
 
   for (const agent of Object.values(agents)) {
     if (agent.workspaceId !== workspaceId) continue;
@@ -23,6 +24,8 @@ export function selectWorkspaceBadgeState(
       hasConnecting = true;
     } else if (agent.status === "error") {
       hasError = true;
+    } else if (agent.status === "disconnected" && agent.isRemoteSession) {
+      hasDisconnectedRemote = true;
     }
   }
 
@@ -36,6 +39,12 @@ export function selectWorkspaceBadgeState(
     return {
       tone: "danger",
       accessibilityLabel: "Remote Control error",
+    };
+  }
+  if (hasDisconnectedRemote) {
+    return {
+      tone: "muted",
+      accessibilityLabel: "Remote session",
     };
   }
   return null;

@@ -391,11 +391,12 @@ describe("RemoteSessionsService hooks and ZeroSub compatibility", () => {
 });
 
 describe("Workspace row badge state selection", () => {
-  it("picks connected > connecting > error icon tones per workspace", async () => {
+  it("picks connected > connecting > error > muted (remote session) icon tones per workspace", async () => {
     const { selectWorkspaceBadgeState } = await import("../client/workspace-badge");
     const base = {
       provider: "claude" as const,
       enabled: true,
+      isRemoteSession: false,
       canToggle: true,
       sessionUrl: null,
       connectUrl: null,
@@ -416,11 +417,20 @@ describe("Workspace row badge state selection", () => {
       selectWorkspaceBadgeState(
         {
           a1: { ...base, agentId: "a1", workspaceId: "ws-1", status: "disabled" },
-          a2: { ...base, agentId: "a2", workspaceId: "ws-2", status: "connected" },
+          a2: { ...base, agentId: "a2", workspaceId: "ws-1", status: "disconnected", isRemoteSession: false },
+          a3: { ...base, agentId: "a3", workspaceId: "ws-2", status: "connected", isRemoteSession: true },
         },
         "ws-1",
       ),
     ).toBeNull();
+    expect(
+      selectWorkspaceBadgeState(
+        {
+          a1: { ...base, agentId: "a1", workspaceId: "ws-1", status: "disconnected", isRemoteSession: true },
+        },
+        "ws-1",
+      )?.tone,
+    ).toBe("muted");
     expect(
       selectWorkspaceBadgeState(
         {
@@ -446,5 +456,340 @@ describe("Workspace row badge state selection", () => {
         "ws-1",
       )?.tone,
     ).toBe("danger");
+  });
+});
+
+describe("Existing remote session discovery, hydration, and import", () => {
+  const tempDirs: string[] = [];
+  const services: RemoteSessionsService[] = [];
+
+  afterEach(async () => {
+    while (services.length > 0) {
+      await services.pop()!.stop();
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("discovers Claude bridge transcripts and Codex remote threads while ignoring ordinary offline sessions", async () => {
+    const {
+      discoverClaudeRemoteTranscripts,
+      discoverCodexRemoteThreads,
+    } = await import("../server/remote-session-importer");
+
+    const root = await mkdtemp(path.join(os.tmpdir(), "prs-import-disc-"));
+    tempDirs.push(root);
+    const claudeHome = path.join(root, "claude");
+    const projectDir = path.join(claudeHome, "projects", "proj-a");
+    const realWorkdir = path.join(root, "repo-a");
+    await mkdir(projectDir, { recursive: true });
+    await mkdir(realWorkdir, { recursive: true });
+
+    // 1) Normal non-remote Claude transcript -> must NOT be discovered.
+    await writeFile(
+      path.join(projectDir, "11111111-1111-4111-8111-111111111111.jsonl"),
+      [
+        JSON.stringify({ type: "user", sessionId: "11111111-1111-4111-8111-111111111111", cwd: realWorkdir }),
+        JSON.stringify({ type: "assistant", sessionId: "11111111-1111-4111-8111-111111111111" }),
+      ].join("\n") + "\n",
+    );
+
+    // 2) Remote Control Claude transcript with bridge-session -> MUST be discovered!
+    await writeFile(
+      path.join(projectDir, "22222222-2222-4222-8222-222222222222.jsonl"),
+      [
+        JSON.stringify({ type: "user", sessionId: "22222222-2222-4222-8222-222222222222", cwd: realWorkdir }),
+        JSON.stringify({
+          type: "bridge-session",
+          sessionId: "22222222-2222-4222-8222-222222222222",
+          bridgeSessionId: "session_01TESTBRIDGE",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const claudeFound = await discoverClaudeRemoteTranscripts([claudeHome]);
+    expect(claudeFound).toHaveLength(1);
+    expect(claudeFound[0]?.sessionId).toBe("22222222-2222-4222-8222-222222222222");
+    expect(claudeFound[0]?.sessionUrl).toBe("https://claude.ai/code/session_01TESTBRIDGE");
+    expect(claudeFound[0]?.cwd).toBe(realWorkdir);
+
+    // 3) Codex daemon discovery: keeps loaded & remote-env threads, skips offline/ephemeral/subagent/metadata threads.
+    const codexFound = await discoverCodexRemoteThreads({
+      accountHome: path.join(root, "codex"),
+      socketPath: "/tmp/fake.sock",
+      connectSocket: async () => {
+        const messageHandlers: Array<(t: string) => void> = [];
+        return {
+          on(event, handler) {
+            if (event === "message") messageHandlers.push(handler as (t: string) => void);
+          },
+          sendText(payload: string) {
+            const req = JSON.parse(payload) as { id: number; method: string };
+            queueMicrotask(() => {
+              let result: unknown = {};
+              if (req.method === "thread/loaded/list") {
+                result = { data: ["codex-live-1"] };
+              } else if (req.method === "thread/list") {
+                result = {
+                  data: [
+                    { id: "codex-live-1", cwd: realWorkdir, environments: null, ephemeral: false, updatedAt: 100 },
+                    { id: "codex-remote-env", cwd: realWorkdir, environments: [{ id: "env_1" }], ephemeral: false, updatedAt: 200 },
+                    { id: "codex-offline-old", cwd: realWorkdir, environments: null, ephemeral: false, updatedAt: 300 },
+                    { id: "codex-subagent", cwd: realWorkdir, parentThreadId: "codex-live-1", environments: [{ id: "env_1" }], updatedAt: 400 },
+                    {
+                      id: "codex-meta-gen",
+                      cwd: realWorkdir,
+                      environments: [{ id: "env_1" }],
+                      preview: "Generate metadata for a coding agent based on the user prompt.",
+                      updatedAt: 500,
+                    },
+                  ],
+                };
+              }
+              for (const h of messageHandlers) {
+                h(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
+              }
+            });
+          },
+          close: vi.fn(),
+        };
+      },
+    });
+
+    expect(codexFound.map((t) => t.sessionId).sort()).toEqual(["codex-live-1", "codex-remote-env"]);
+  });
+
+  it("hydrates existing Paseo remote chats on reload and imports unimported remote sessions while skipping active external Claude PIDs", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "prs-import-svc-"));
+    tempDirs.push(root);
+    const claudeHome = path.join(root, "claude");
+    const codexHome = path.join(root, "codex");
+    const sessionsDir = path.join(claudeHome, "sessions");
+    const projectDir = path.join(claudeHome, "projects", "proj");
+    const repoExisting = path.join(root, "repo-existing");
+    const repoImportable = path.join(root, "repo-importable");
+    const repoExternalLive = path.join(root, "repo-external-live");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(projectDir, { recursive: true });
+    await mkdir(codexHome, { recursive: true });
+    await mkdir(repoExisting, { recursive: true });
+    await mkdir(repoImportable, { recursive: true });
+    await mkdir(repoExternalLive, { recursive: true });
+
+    // A) Active Claude session that is ALREADY in Paseo (simulating plugin reload with live Claude bridge)
+    await writeFile(
+      path.join(sessionsDir, "1001.json"),
+      JSON.stringify({
+        pid: 1001,
+        sessionId: "sid-existing-paseo",
+        cwd: repoExisting,
+        entrypoint: "sdk-cli",
+        bridgeSessionId: "session_01EXISTING",
+        updatedAt: 1000,
+      }),
+    );
+
+    // B) Active EXTERNAL Claude session NOT in Paseo (PID 2002 is alive -> must skip importing while alive!)
+    await writeFile(
+      path.join(sessionsDir, "2002.json"),
+      JSON.stringify({
+        pid: 2002,
+        sessionId: "sid-external-live",
+        cwd: repoExternalLive,
+        entrypoint: "remote-control",
+        bridgeSessionId: "session_01EXTLIVE",
+        updatedAt: 2000,
+      }),
+    );
+
+    // C) Completed Claude remote transcript NOT in Paseo -> MUST be imported!
+    await writeFile(
+      path.join(projectDir, "sid-import-me.jsonl"),
+      [
+        JSON.stringify({ type: "user", sessionId: "sid-import-me", cwd: repoImportable }),
+        JSON.stringify({
+          type: "bridge-session",
+          sessionId: "sid-import-me",
+          bridgeSessionId: "session_01IMPORTME",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const importedCalls: Array<{ provider: string; sessionId: string; cwd: string }> = [];
+    const metadataWrites: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
+
+    const codexDaemon = new CodexDaemonManager({
+      mainHome: codexHome,
+      platform: "linux",
+      runner: async () => ({ code: 1, stdout: "", stderr: "not running", timedOut: false }),
+    });
+
+    const service = new RemoteSessionsService({
+      codexDaemon,
+      claudeHomes: [claudeHome],
+      codexHomes: [codexHome],
+      resolveNode: async () => ({ nodePath: process.execPath, error: null }),
+      materializeWrapper: async () => path.resolve("fake-wrapper.mjs"),
+      isProcessAlive: (pid) => pid === 1001 || pid === 2002,
+      importExecutor: async (req) => {
+        importedCalls.push(req);
+        return {
+          status: "imported",
+          agentId: "paseo-imported-1",
+          error: null,
+        };
+      },
+    });
+    services.push(service);
+
+    const fakeAgents: any[] = [
+      {
+        id: "paseo-existing-1",
+        provider: "claude",
+        cwd: repoExisting,
+        workspaceId: "ws-existing",
+        status: "idle",
+        title: "Existing chat",
+        persistence: { provider: "claude", sessionId: "sid-existing-paseo" },
+        metadata: {},
+      },
+    ];
+
+    const fakePaseo: any = {
+      agents: {
+        subscribe: () => () => {},
+        list: async (opts?: { subscribe?: object }) => ({
+          requestId: "r1",
+          entries: fakeAgents.map((agent) => ({ agent })),
+          pageInfo: { hasMore: false, nextCursor: null },
+          ...(opts?.subscribe
+            ? {
+                subscriptionId: "sub-1",
+                subscription: { release: async () => {} },
+              }
+            : {}),
+        }),
+        ref: (id: string) => ({
+          refresh: async () => {
+            if (id === "paseo-imported-1") {
+              return {
+                agent: {
+                  id: "paseo-imported-1",
+                  provider: "claude",
+                  cwd: repoImportable,
+                  workspaceId: "ws-imported",
+                  status: "idle",
+                  persistence: { provider: "claude", sessionId: "sid-import-me" },
+                },
+                project: null,
+              };
+            }
+            return null;
+          },
+          setMetadata: async (patch: Record<string, unknown>) => {
+            metadataWrites.push({ agentId: id, patch });
+          },
+        }),
+      },
+    };
+
+    const result = await service.importRemoteSessionsNow(fakePaseo);
+    expect(result.ok).toBe(true);
+    expect(result.importedCount).toBe(1);
+    expect(result.skippedActiveExternalCount).toBe(1);
+    expect(importedCalls).toEqual([
+      { provider: "claude", sessionId: "sid-import-me", cwd: repoImportable },
+    ]);
+
+    const snap = service.getSnapshot();
+    // 1) Existing Paseo Claude session with live PID 1001 hydrated as `connected`!
+    expect(snap.agents["paseo-existing-1"]?.status).toBe("connected");
+    expect(snap.agents["paseo-existing-1"]?.workspaceId).toBe("ws-existing");
+    expect(snap.agents["paseo-existing-1"]?.sessionUrl).toBe(
+      "https://claude.ai/code/session_01EXISTING",
+    );
+
+    // 2) Newly imported Claude remote session marked as `isRemoteSession: true` on `ws-imported`!
+    expect(snap.agents["paseo-imported-1"]?.isRemoteSession).toBe(true);
+    expect(snap.agents["paseo-imported-1"]?.workspaceId).toBe("ws-imported");
+    expect(snap.agents["paseo-imported-1"]?.sessionUrl).toBe(
+      "https://claude.ai/code/session_01IMPORTME",
+    );
+    expect(metadataWrites.some((w) => w.agentId === "paseo-imported-1")).toBe(true);
+
+    // 3) Second run deduplicates and imports 0 additional sessions!
+    const second = await service.importRemoteSessionsNow(fakePaseo);
+    expect(second.importedCount).toBe(0);
+    expect(importedCalls).toHaveLength(1);
+  });
+
+  it("starts the shared Codex daemon during import when enabled and imports its remote threads", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "prs-import-codex-"));
+    tempDirs.push(root);
+    const codexHome = path.join(root, "codex");
+    const repo = path.join(root, "repo");
+    await mkdir(codexHome, { recursive: true });
+    await mkdir(repo, { recursive: true });
+
+    let daemonStarted = false;
+    const codexDaemon = new CodexDaemonManager({
+      mainHome: path.join(root, "main-codex"),
+      platform: "linux",
+      runner: async (_cmd, args, options) => {
+        const sock = path.join(options.env.CODEX_HOME!, "app-server-control", "app-server-control.sock");
+        if (args[0] === "app-server" && args[2] === "start") {
+          daemonStarted = true;
+          return { code: 0, stdout: "Started\n", stderr: "", timedOut: false };
+        }
+        if (args[0] === "app-server" && args[2] === "version" && daemonStarted) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ status: "running", socketPath: sock, cliVersion: "0.172.0" }),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return { code: 1, stdout: "", stderr: "not running", timedOut: false };
+      },
+    });
+
+    const importedCalls: Array<{ provider: string; sessionId: string; cwd: string }> = [];
+    const service = new RemoteSessionsService({
+      codexDaemon,
+      claudeHomes: [path.join(root, "claude")],
+      codexHomes: [codexHome],
+      resolveNode: async () => ({ nodePath: process.execPath, error: null }),
+      materializeWrapper: async () => path.resolve("fake-wrapper.mjs"),
+      importExecutor: async (req) => {
+        importedCalls.push(req);
+        return { status: "imported", agentId: "paseo-codex-1", error: null };
+      },
+      codexSocketConnector: async () => {
+        const handlers: Array<(t: string) => void> = [];
+        return {
+          on(event, handler) {
+            if (event === "message") handlers.push(handler as (t: string) => void);
+          },
+          sendText(payload: string) {
+            const req = JSON.parse(payload) as { id: number; method: string };
+            const result =
+              req.method === "thread/list"
+                ? { data: [{ id: "codex-rc-1", cwd: repo, environments: [{ id: "env_1" }], updatedAt: 1 }] }
+                : { data: [] };
+            queueMicrotask(() => handlers.forEach((h) => h(JSON.stringify({ id: req.id, result }))));
+          },
+          close: vi.fn(),
+        };
+      },
+    });
+    services.push(service);
+    service.setSettingsForTest({ codexSharedDaemonEnabled: true });
+
+    const result = await service.importRemoteSessionsNow();
+    expect(daemonStarted).toBe(true);
+    expect(result.importedCount).toBe(1);
+    expect(importedCalls).toEqual([{ provider: "codex", sessionId: "codex-rc-1", cwd: repo }]);
   });
 });

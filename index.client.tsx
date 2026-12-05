@@ -1,5 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { setAgentRemoteControlRpc } from "./shared/rpc";
+import { importRemoteSessionsRpc, setAgentRemoteControlRpc } from "./shared/rpc";
 import { RemoteSessionsSettingsScreen } from "./client/settings-screen";
 import { createRemoteSessionsStore } from "./client/store";
 import { openExternal } from "./client/web";
@@ -40,6 +40,16 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeImportRemoteSessionsCommand = client.addCommandCenterItem({
+    id: "import-remote-sessions",
+    title: "Remote Sessions: Import Remote Sessions",
+    icon: "Radio",
+    context: "global",
+    async onSelect({ rpc }) {
+      await rpc(importRemoteSessionsRpc, {});
+    },
+  });
+
   const removeToggleClaudeCommand = client.addCommandCenterItem({
     id: "toggle-claude-remote-control",
     title: "Remote Sessions: Toggle Claude Remote Control",
@@ -68,6 +78,7 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     removeOpenInClaudeCommand();
     removeToggleClaudeCommand();
+    removeImportRemoteSessionsCommand();
     removeOpenSettingsCommand();
     removeWorkspaceBadge();
     removeSettings();

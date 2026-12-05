@@ -13,7 +13,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { REMOTE_STATUS_LABELS, type RemoteSessionsSnapshot } from "../shared/model";
-import { startCodexPairingRpc } from "../shared/rpc";
+import { importRemoteSessionsRpc, startCodexPairingRpc } from "../shared/rpc";
 import {
   remoteSessionsSettings,
   type RemoteSessionsSettings,
@@ -36,10 +36,14 @@ export function RemoteSessionsSettingsScreen({
 }: SettingsScreenProps) {
   const settings = useSettings(remoteSessionsSettings);
   const startCodexPairing = useRpc(startCodexPairingRpc);
+  const runImportRemoteSessions = useRpc(importRemoteSessionsRpc);
   const [snapshot, setSnapshot] = useState<RemoteSessionsSnapshot>(() => store.getSnapshot());
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [ephemeralPairing, setEphemeralPairing] = useState<EphemeralPairing | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importFeedback, setImportFeedback] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
 
   useEffect(() => {
     setSnapshot(store.getSnapshot());
@@ -141,7 +145,28 @@ export function RemoteSessionsSettingsScreen({
     }
   };
 
+  const handleImportNow = async () => {
+    setImportBusy(true);
+    setImportError(null);
+    setImportFeedback(null);
+    try {
+      const result = await runImportRemoteSessions({});
+      if (result.ok) {
+        setImportFeedback(result.message ?? "Remote session sync completed.");
+      } else {
+        setImportError(result.message ?? "Failed to import remote sessions.");
+      }
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
   const codexDaemons = Object.values(snapshot.codexDaemons);
+  const defaultImportHint = snapshot.lastImport.lastImportAt
+    ? `Last checked at ${new Date(snapshot.lastImport.lastImportAt).toLocaleTimeString()} · ${snapshot.lastImport.importedCount} imported`
+    : "Scans local Claude Remote Control sessions and running Codex daemons and adds them as normal Paseo chats.";
 
   return (
     <View style={styles.container}>
@@ -152,6 +177,28 @@ export function RemoteSessionsSettingsScreen({
           </SettingsCard>
         </SettingsSection>
       ) : null}
+
+      <SettingsSection title="Existing Remote Sessions">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Import remote sessions"
+            hint="Automatically imports existing Claude and Codex remote sessions on this host as normal Paseo chats with a Remote icon badge."
+            value={values.importRemoteSessions}
+            disabled={settings.saving}
+            onValueChange={(next) => updateFlag("importRemoteSessions", next)}
+          />
+          <SettingsAction
+            label="Import remote sessions now"
+            hint={importFeedback ?? defaultImportHint}
+            error={importError ?? snapshot.lastImport.error ?? undefined}
+            actionLabel={importBusy ? "Importing…" : "Import now"}
+            disabled={importBusy}
+            onPress={() => {
+              void handleImportNow();
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
 
       <SettingsSection title="Claude Code Remote Control">
         <SettingsCard>

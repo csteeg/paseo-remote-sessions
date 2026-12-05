@@ -6,10 +6,12 @@ import type {
   PluginSessionOpenRequest,
   PluginSettingsState,
 } from "@getpaseo/plugin/server";
+import type { PaseoAgent } from "@getpaseo/client";
 import {
   AGENT_METADATA_KEY,
   type AgentRemoteState,
   type CodexPairingStatus,
+  type RemoteImportSummary,
   type RemoteProvider,
   type RemoteSessionsSnapshot,
   type RemoteSessionStatus,
@@ -31,6 +33,20 @@ import {
   ensureMaterializedWrapperScript,
   resolveNodeExecutable,
 } from "./node-runtime";
+import {
+  claudeBridgeSessionUrl,
+  defaultIsProcessAlive,
+  defaultPaseoImportExecutor,
+  discoverClaudeRemoteTranscripts,
+  discoverCodexRemoteThreads,
+  isExistingDirectory,
+  readActiveClaudeSessionRecords,
+  type ActiveClaudeSessionRecord,
+  type CodexSocketConnector,
+  type DiscoveredRemoteSession,
+  type PaseoImportExecutor,
+  type ProcessAliveChecker,
+} from "./remote-session-importer";
 import { checkCodexLaunchCompatibility } from "./wrapper/codex-bridge";
 import type {
   ServerToWrapperMessage,
@@ -41,6 +57,12 @@ export interface RemoteSessionsServiceOptions {
   codexDaemon?: CodexDaemonManager;
   resolveNode?: typeof resolveNodeExecutable;
   materializeWrapper?: typeof ensureMaterializedWrapperScript;
+  claudeHomes?: readonly string[];
+  codexHomes?: readonly string[];
+  isProcessAlive?: ProcessAliveChecker;
+  importExecutor?: PaseoImportExecutor;
+  codexSocketConnector?: CodexSocketConnector;
+  autoImportIntervalMs?: number;
 }
 
 const PROCESS_BOUND_ENV_KEYS_SET = new Set([
@@ -112,19 +134,47 @@ function toCodexPairingStatus(
   return "ready";
 }
 
+function normalizeRemoteProvider(rawProvider: string | null | undefined): RemoteProvider | null {
+  if (!rawProvider) return null;
+  const base = rawProvider.split("/")[0]?.trim().toLowerCase();
+  if (base === "claude") return "claude";
+  if (base === "codex") return "codex";
+  return null;
+}
+
+function sessionHandleKey(provider: RemoteProvider, sessionId: string): string {
+  return `${provider}\0${sessionId}`;
+}
+
 export class RemoteSessionsService {
   private settings: RemoteSessionsSettings = { ...DEFAULT_REMOTE_SESSIONS_SETTINGS };
   private readonly agents = new Map<string, AgentRemoteState>();
   private readonly claudeAgentOverrides = new Map<string, boolean>();
   private readonly agentMetadataCache = new Map<string, Record<string, unknown>>();
   private readonly agentTitles = new Map<string, string>();
+  private readonly observedClaudeHomes = new Set<string>();
+  private readonly observedCodexHomes = new Set<string>();
+  private readonly settledImportHandles = new Set<string>();
+  private readonly importingCandidatesByCwd = new Map<string, DiscoveredRemoteSession>();
   private readonly listeners = new Set<() => void>();
 
   private readonly controlServer: WrapperControlServer;
   private readonly codexDaemon: CodexDaemonManager;
   private readonly resolveNodeFn: typeof resolveNodeExecutable;
   private readonly materializeWrapperFn: typeof ensureMaterializedWrapperScript;
+  private readonly configuredClaudeHomes: readonly string[] | null;
+  private readonly configuredCodexHomes: readonly string[] | null;
+  private readonly isProcessAliveFn: ProcessAliveChecker;
+  private readonly importExecutorFn: PaseoImportExecutor;
+  private readonly codexSocketConnectorFn?: CodexSocketConnector;
+  private readonly autoImportIntervalMs: number;
 
+  private lastImport: RemoteImportSummary = {
+    lastImportAt: null,
+    importedCount: 0,
+    skippedActiveExternalCount: 0,
+    error: null,
+  };
   private nodePath: string | null = null;
   private nodeError: string | null = null;
   private wrapperScriptPath: string | null = null;
@@ -133,11 +183,26 @@ export class RemoteSessionsService {
   private attachedPaseo: PluginHookContext["paseo"] | null = null;
   private agentUpdateUnsub: (() => void) | null = null;
   private agentListSubscriptionRelease: (() => Promise<void> | void) | null = null;
+  private autoImportTimer: ReturnType<typeof setInterval> | null = null;
+  private importInflight: Promise<{
+    ok: boolean;
+    importedCount: number;
+    skippedActiveExternalCount: number;
+    importedAgentIds: string[];
+    message: string | null;
+    snapshot: RemoteSessionsSnapshot;
+  }> | null = null;
   private startPromise: Promise<void> | null = null;
 
   constructor(options: RemoteSessionsServiceOptions = {}) {
     this.resolveNodeFn = options.resolveNode ?? resolveNodeExecutable;
     this.materializeWrapperFn = options.materializeWrapper ?? ensureMaterializedWrapperScript;
+    this.configuredClaudeHomes = options.claudeHomes ?? null;
+    this.configuredCodexHomes = options.codexHomes ?? null;
+    this.isProcessAliveFn = options.isProcessAlive ?? defaultIsProcessAlive;
+    this.importExecutorFn = options.importExecutor ?? defaultPaseoImportExecutor;
+    this.codexSocketConnectorFn = options.codexSocketConnector;
+    this.autoImportIntervalMs = options.autoImportIntervalMs ?? 20_000;
     this.codexDaemon =
       options.codexDaemon ??
       new CodexDaemonManager({
@@ -182,6 +247,7 @@ export class RemoteSessionsService {
   }
 
   async stop(): Promise<void> {
+    this.stopAutoImportLoop();
     this.detachPaseoTitleWatcher();
     await this.controlServer.stop();
   }
@@ -196,28 +262,38 @@ export class RemoteSessionsService {
       this.agentUpdateUnsub = paseo.agents.subscribe((update) => {
         if (update.kind === "upsert") {
           this.onAgentTitleObserved(update.agent.id, update.agent.title ?? null);
+          void this.reconcilePaseoAgents([update.agent]).catch(() => undefined);
         }
       });
     } catch {
       this.agentUpdateUnsub = null;
     }
 
-    // Request the daemon to stream live agent_update events (including async title generation & renames).
+    // Request the daemon to stream live agent_update events (including async title generation & renames),
+    // and hydrate Remote Control state for existing Paseo chats.
     void paseo.agents
       .list({ subscribe: {} })
-      .then((result) => {
+      .then(async (result) => {
         if (this.attachedPaseo !== paseo) {
           void result.subscription.release();
           return;
         }
+        const snapshots: PaseoAgent[] = [];
         for (const entry of result.entries) {
+          snapshots.push(entry.agent);
           if (entry.agent.title) {
             this.onAgentTitleObserved(entry.agent.id, entry.agent.title);
           }
         }
         this.agentListSubscriptionRelease = () => result.subscription.release();
+        await this.reconcilePaseoAgents(snapshots);
+        if (this.settings.importRemoteSessions) {
+          void this.importRemoteSessionsNow().catch(() => undefined);
+        }
       })
       .catch(() => undefined);
+
+    this.syncAutoImportLoop();
   }
 
   onAgentTitleObserved(
@@ -262,12 +338,22 @@ export class RemoteSessionsService {
 
   applySettings(state: PluginSettingsState<typeof import("../shared/settings").RemoteSessionsSettingsSchema>): void {
     if (state.status !== "ready") return;
+    const wasImporting = this.settings.importRemoteSessions;
     this.settings = { ...state.values };
+    this.syncAutoImportLoop();
+    if (!wasImporting && this.settings.importRemoteSessions && this.paseo) {
+      void this.importRemoteSessionsNow().catch(() => undefined);
+    }
     this.notifyListeners();
   }
 
   setSettingsForTest(settings: Partial<RemoteSessionsSettings>): void {
+    const wasImporting = this.settings.importRemoteSessions;
     this.settings = { ...this.settings, ...settings };
+    this.syncAutoImportLoop();
+    if (!wasImporting && this.settings.importRemoteSessions && this.paseo) {
+      void this.importRemoteSessionsNow().catch(() => undefined);
+    }
     this.notifyListeners();
   }
 
@@ -287,6 +373,7 @@ export class RemoteSessionsService {
       settings: { ...this.settings },
       agents: agentsRecord,
       codexDaemons: this.codexDaemon.snapshot(),
+      lastImport: { ...this.lastImport },
       zeroSubDetected: this.zeroSubDetected,
       nodeAvailable: Boolean(this.nodePath),
       nodeError: this.nodeError,
@@ -322,6 +409,12 @@ export class RemoteSessionsService {
         this.zeroSubDetected = true;
       }
     }
+    if (request.env?.CLAUDE_CONFIG_DIR) {
+      this.observedClaudeHomes.add(path.resolve(request.env.CLAUDE_CONFIG_DIR));
+    }
+    if (request.env?.CODEX_HOME) {
+      this.observedCodexHomes.add(path.resolve(request.env.CODEX_HOME));
+    }
     if (
       looksLikeZeroSubHome(request.env?.CLAUDE_CONFIG_DIR) ||
       looksLikeZeroSubHome(request.env?.CODEX_HOME)
@@ -336,8 +429,27 @@ export class RemoteSessionsService {
 
     const isClaude = request.provider === "claude";
     const isCodex = request.provider === "codex";
+    const pendingImported =
+      request.reason === "import"
+        ? this.importingCandidatesByCwd.get(`${request.provider}\0${path.resolve(request.cwd)}`)
+        : undefined;
 
     if (isClaude && !this.settings.claudeRemoteControlEnabled) {
+      if (pendingImported) {
+        this.setAgentState(
+          this.createBaseAgentState(request.agentId, request.provider, {
+            workspaceId: request.workspaceId ?? null,
+            status: "disconnected",
+            enabled: false,
+            isRemoteSession: true,
+            canToggle: false,
+            bridgeSessionId: pendingImported.bridgeSessionId,
+            sessionUrl: pendingImported.sessionUrl,
+            accountHome: pendingImported.accountHome,
+            accountLabel: deriveClaudeAccountLabel(pendingImported.accountHome, request.metadata),
+          }),
+        );
+      }
       return undefined;
     }
     if (
@@ -345,6 +457,19 @@ export class RemoteSessionsService {
       !this.settings.codexSharedDaemonEnabled &&
       !this.settings.codexRemoteControlEnabled
     ) {
+      if (pendingImported) {
+        this.setAgentState(
+          this.createBaseAgentState(request.agentId, request.provider, {
+            workspaceId: request.workspaceId ?? null,
+            status: "disconnected",
+            enabled: false,
+            isRemoteSession: true,
+            canToggle: false,
+            accountHome: pendingImported.accountHome,
+            accountLabel: codexAccountLabel(pendingImported.accountHome),
+          }),
+        );
+      }
       return undefined;
     }
 
@@ -363,6 +488,10 @@ export class RemoteSessionsService {
         }),
       );
       return undefined;
+    }
+
+    if (isClaude && pendingImported && !this.claudeAgentOverrides.has(request.agentId)) {
+      this.claudeAgentOverrides.set(request.agentId, true);
     }
 
     const wrap = this.buildLaunchWrap(request.agentId, request.provider);
@@ -388,12 +517,19 @@ export class RemoteSessionsService {
     const autoEnableClaude =
       isClaude &&
       (this.claudeAgentOverrides.get(request.agentId) ?? this.settings.claudeAutoEnable);
+    const existing = this.agents.get(request.agentId);
 
     const initialState = this.createBaseAgentState(request.agentId, request.provider, {
-      workspaceId: request.workspaceId ?? null,
+      workspaceId: request.workspaceId ?? existing?.workspaceId ?? null,
       status: isClaude ? (autoEnableClaude ? "connecting" : "disabled") : "connecting",
       enabled: isClaude ? autoEnableClaude : true,
+      isRemoteSession:
+        Boolean(existing?.isRemoteSession) ||
+        Boolean(pendingImported) ||
+        (isClaude ? autoEnableClaude : this.settings.codexRemoteControlEnabled),
       canToggle: isClaude,
+      bridgeSessionId: pendingImported?.bridgeSessionId ?? existing?.bridgeSessionId ?? null,
+      sessionUrl: pendingImported?.sessionUrl ?? existing?.sessionUrl ?? null,
       accountLabel: isClaude
         ? deriveClaudeAccountLabel(request.env?.CLAUDE_CONFIG_DIR ?? null, request.metadata)
         : request.env?.CODEX_HOME
@@ -421,7 +557,7 @@ export class RemoteSessionsService {
     if (!existing) return;
     this.setAgentState({
       ...existing,
-      status: existing.enabled ? "disconnected" : "disabled",
+      status: existing.enabled || existing.isRemoteSession ? "disconnected" : "disabled",
       enabled: false,
       canToggle: false,
       codexSharedDaemonActive: false,
@@ -625,15 +761,30 @@ export class RemoteSessionsService {
       const prev =
         this.agents.get(message.agentId) ??
         this.createBaseAgentState(message.agentId, message.provider);
+      const nextSessionUrl =
+        message.sessionUrl !== undefined ? message.sessionUrl : prev.sessionUrl;
+      const nextBridgeSessionId =
+        message.bridgeSessionId !== undefined ? message.bridgeSessionId : prev.bridgeSessionId;
+      const nextSharedActive =
+        message.sharedDaemonActive !== undefined
+          ? message.sharedDaemonActive
+          : prev.codexSharedDaemonActive;
       const next: AgentRemoteState = {
         ...prev,
         status: message.status,
         enabled: message.enabled,
+        isRemoteSession:
+          prev.isRemoteSession ||
+          message.status === "connected" ||
+          Boolean(nextSessionUrl) ||
+          Boolean(nextBridgeSessionId) ||
+          (message.provider === "codex" &&
+            nextSharedActive &&
+            this.settings.codexRemoteControlEnabled),
         canToggle: message.provider === "claude" && this.controlServer.hasConnectedAgent(message.agentId),
-        sessionUrl: message.sessionUrl !== undefined ? message.sessionUrl : prev.sessionUrl,
+        sessionUrl: nextSessionUrl,
         connectUrl: message.connectUrl !== undefined ? message.connectUrl : prev.connectUrl,
-        bridgeSessionId:
-          message.bridgeSessionId !== undefined ? message.bridgeSessionId : prev.bridgeSessionId,
+        bridgeSessionId: nextBridgeSessionId,
         codexSocketPath:
           message.codexSocketPath !== undefined ? message.codexSocketPath : prev.codexSocketPath,
         codexServerName:
@@ -642,17 +793,10 @@ export class RemoteSessionsService {
           message.codexEnvironmentId !== undefined
             ? message.codexEnvironmentId
             : prev.codexEnvironmentId,
-        codexSharedDaemonActive:
-          message.sharedDaemonActive !== undefined
-            ? message.sharedDaemonActive
-            : prev.codexSharedDaemonActive,
+        codexSharedDaemonActive: nextSharedActive,
         pairingStatus:
           message.provider === "codex"
-            ? toCodexPairingStatus(
-                message.status,
-                message.sharedDaemonActive ?? prev.codexSharedDaemonActive,
-                null,
-              )
+            ? toCodexPairingStatus(message.status, nextSharedActive, null)
             : null,
         error: message.error !== undefined ? message.error : null,
         updatedAt: new Date().toISOString(),
@@ -754,6 +898,10 @@ export class RemoteSessionsService {
       ...prev,
       status: daemon.status,
       enabled: daemon.running,
+      isRemoteSession:
+        prev.isRemoteSession ||
+        (daemon.running &&
+          (this.settings.codexRemoteControlEnabled || daemon.remoteControlStatus === "connected")),
       canToggle: false,
       accountLabel: daemon.accountLabel,
       accountHome: daemon.accountHome,
@@ -780,11 +928,489 @@ export class RemoteSessionsService {
     if (prev.status === "disconnected" || prev.status === "disabled") return;
     this.setAgentState({
       ...prev,
-      status: prev.enabled ? "disconnected" : "disabled",
+      status: prev.enabled || prev.isRemoteSession ? "disconnected" : "disabled",
       canToggle: false,
       codexSharedDaemonActive: false,
       updatedAt: new Date().toISOString(),
     });
+  }
+
+  private getClaudeHomes(): string[] {
+    if (this.configuredClaudeHomes) {
+      return [...new Set(this.configuredClaudeHomes.map((h) => path.resolve(h)))];
+    }
+    return [...new Set([defaultClaudeHome(), ...this.observedClaudeHomes])];
+  }
+
+  private getCodexHomes(): string[] {
+    if (this.configuredCodexHomes) {
+      return [...new Set(this.configuredCodexHomes.map((h) => path.resolve(h)))];
+    }
+    const homes = new Set<string>([defaultCodexHome(), ...this.observedCodexHomes]);
+    for (const agent of this.agents.values()) {
+      if (agent.provider === "codex" && agent.accountHome) {
+        homes.add(path.resolve(agent.accountHome));
+      }
+    }
+    return [...homes];
+  }
+
+  private syncAutoImportLoop(): void {
+    if (!this.settings.importRemoteSessions) {
+      this.stopAutoImportLoop();
+      return;
+    }
+    if (this.autoImportTimer) return;
+    this.autoImportTimer = setInterval(() => {
+      if (this.settings.importRemoteSessions && this.paseo) {
+        void this.importRemoteSessionsNow().catch(() => undefined);
+      }
+    }, this.autoImportIntervalMs);
+    this.autoImportTimer.unref?.();
+  }
+
+  private stopAutoImportLoop(): void {
+    if (this.autoImportTimer) {
+      clearInterval(this.autoImportTimer);
+      this.autoImportTimer = null;
+    }
+  }
+
+  /**
+   * Reconciles Paseo agent snapshots with persisted `AGENT_METADATA_KEY` and live
+   * `<claudeHome>/sessions/*.json` bridge metadata so existing Paseo remote sessions
+   * retain their Remote badge and `claude.ai/code` URL across reloads and restarts.
+   */
+  async reconcilePaseoAgents(
+    agents: readonly PaseoAgent[],
+    preloadedClaudeRecords?: readonly ActiveClaudeSessionRecord[],
+  ): Promise<void> {
+    if (agents.length === 0) return;
+
+    const claudeRecords =
+      preloadedClaudeRecords ??
+      (await readActiveClaudeSessionRecords(this.getClaudeHomes(), this.isProcessAliveFn));
+    const claudeBySessionId = new Map<string, ActiveClaudeSessionRecord>();
+    for (const rec of claudeRecords) {
+      claudeBySessionId.set(rec.sessionId, rec);
+    }
+
+    let changed = false;
+
+    for (const agent of agents) {
+      if (agent.archivedAt) {
+        if (this.agents.delete(agent.id)) {
+          changed = true;
+        }
+        continue;
+      }
+
+      const provider = normalizeRemoteProvider(agent.provider);
+      if (!provider) continue;
+
+      if (agent.metadata && typeof agent.metadata === "object") {
+        this.agentMetadataCache.set(agent.id, { ...(agent.metadata as Record<string, unknown>) });
+      }
+
+      const prev = this.agents.get(agent.id);
+      const workspaceId = agent.workspaceId ?? prev?.workspaceId ?? null;
+      const wrapperConnected = this.controlServer.hasConnectedAgent(agent.id);
+
+      // Keep workspaceId up to date on already-connected wrapper sessions without clobbering live state.
+      if (wrapperConnected && prev) {
+        if (workspaceId && prev.workspaceId !== workspaceId) {
+          this.agents.set(agent.id, { ...prev, workspaceId });
+          changed = true;
+        }
+        continue;
+      }
+
+      const sessionId = agent.persistence?.sessionId?.trim() || null;
+      const liveClaude =
+        provider === "claude" && sessionId ? claudeBySessionId.get(sessionId) : undefined;
+      const savedMetaRaw = agent.metadata?.[AGENT_METADATA_KEY];
+      const savedMeta =
+        savedMetaRaw && typeof savedMetaRaw === "object" && !Array.isArray(savedMetaRaw)
+          ? (savedMetaRaw as Record<string, unknown>)
+          : null;
+
+      const savedSessionUrl =
+        typeof savedMeta?.sessionUrl === "string" && savedMeta.sessionUrl.trim()
+          ? savedMeta.sessionUrl.trim()
+          : null;
+      const savedBridgeId =
+        typeof savedMeta?.bridgeSessionId === "string" && savedMeta.bridgeSessionId.trim()
+          ? savedMeta.bridgeSessionId.trim()
+          : null;
+      const savedIsRemote =
+        savedMeta?.isRemoteSession === true ||
+        Boolean(savedSessionUrl) ||
+        Boolean(savedBridgeId) ||
+        savedMeta?.status === "connected" ||
+        (provider === "codex" && savedMeta?.codexSharedDaemonActive === true);
+
+      const liveHasBridge = Boolean(
+        liveClaude &&
+          (liveClaude.bridgeSessionId || liveClaude.entrypoint === "remote-control"),
+      );
+
+      if (!liveHasBridge && !savedIsRemote && !prev?.isRemoteSession) {
+        if (prev && workspaceId && prev.workspaceId !== workspaceId) {
+          this.agents.set(agent.id, { ...prev, workspaceId });
+          changed = true;
+        }
+        continue;
+      }
+
+      const bridgeSessionId =
+        liveClaude?.bridgeSessionId ?? prev?.bridgeSessionId ?? savedBridgeId ?? null;
+      const sessionUrl =
+        liveClaude?.sessionUrl ??
+        claudeBridgeSessionUrl(bridgeSessionId) ??
+        prev?.sessionUrl ??
+        savedSessionUrl ??
+        null;
+
+      let status: RemoteSessionStatus = "disconnected";
+      let enabled = false;
+      if (provider === "claude") {
+        if (liveHasBridge && liveClaude?.alive && agent.status !== "closed") {
+          status = "connected";
+          enabled = true;
+        } else if (prev?.status === "connecting") {
+          status = "connecting";
+          enabled = prev.enabled;
+        }
+      } else {
+        const accountHome = prev?.accountHome ?? defaultCodexHome();
+        const daemon = this.codexDaemon.getAccountState(codexAccountKey(accountHome));
+        if (daemon?.running && agent.status !== "closed") {
+          status = daemon.status;
+          enabled = true;
+        }
+      }
+
+      const next = this.createBaseAgentState(agent.id, provider, {
+        ...prev,
+        workspaceId,
+        status,
+        enabled,
+        isRemoteSession: true,
+        canToggle: provider === "claude" && wrapperConnected,
+        bridgeSessionId,
+        sessionUrl,
+        accountHome:
+          liveClaude?.accountHome ??
+          prev?.accountHome ??
+          (provider === "claude" ? defaultClaudeHome() : defaultCodexHome()),
+        accountLabel:
+          prev?.accountLabel ??
+          (typeof savedMeta?.accountLabel === "string" ? savedMeta.accountLabel : null) ??
+          (provider === "claude"
+            ? deriveClaudeAccountLabel(
+                liveClaude?.accountHome ?? defaultClaudeHome(),
+                this.agentMetadataCache.get(agent.id),
+              )
+            : codexAccountLabel(defaultCodexHome())),
+        updatedAt: new Date().toISOString(),
+      });
+
+      const changedMeaningfully =
+        !prev ||
+        prev.workspaceId !== next.workspaceId ||
+        prev.status !== next.status ||
+        prev.enabled !== next.enabled ||
+        prev.isRemoteSession !== next.isRemoteSession ||
+        prev.sessionUrl !== next.sessionUrl ||
+        prev.bridgeSessionId !== next.bridgeSessionId;
+
+      if (changedMeaningfully) {
+        this.agents.set(agent.id, next);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.notifyListeners();
+    }
+  }
+
+  /**
+   * Discovers existing Claude and Codex remote sessions on this host and imports
+   * any unimported sessions into Paseo as normal chats with the Remote icon badge.
+   */
+  async importRemoteSessionsNow(paseo?: PluginHookContext["paseo"]): Promise<{
+    ok: boolean;
+    importedCount: number;
+    skippedActiveExternalCount: number;
+    importedAgentIds: string[];
+    message: string | null;
+    snapshot: RemoteSessionsSnapshot;
+  }> {
+    if (paseo) {
+      this.attachPaseo(paseo);
+    }
+    if (this.importInflight) {
+      return this.importInflight;
+    }
+    const work = this.importRemoteSessionsInner().finally(() => {
+      if (this.importInflight === work) {
+        this.importInflight = null;
+      }
+    });
+    this.importInflight = work;
+    return work;
+  }
+
+  private async importRemoteSessionsInner(): Promise<{
+    ok: boolean;
+    importedCount: number;
+    skippedActiveExternalCount: number;
+    importedAgentIds: string[];
+    message: string | null;
+    snapshot: RemoteSessionsSnapshot;
+  }> {
+    const importedAgentIds: string[] = [];
+    let skippedActiveExternalCount = 0;
+
+    try {
+      const claudeHomes = this.getClaudeHomes();
+      const [activeClaudeRecords, transcriptClaudeSessions, agentListResult] = await Promise.all([
+        readActiveClaudeSessionRecords(claudeHomes, this.isProcessAliveFn),
+        discoverClaudeRemoteTranscripts(claudeHomes),
+        this.paseo ? this.paseo.agents.list().catch(() => null) : Promise.resolve(null),
+      ]);
+
+      const paseoAgents = agentListResult ? agentListResult.entries.map((e) => e.agent) : [];
+      if (paseoAgents.length > 0) {
+        await this.reconcilePaseoAgents(paseoAgents, activeClaudeRecords);
+      }
+
+      const knownHandles = new Set<string>();
+      for (const agent of paseoAgents) {
+        if (agent.archivedAt) continue;
+        const provider = normalizeRemoteProvider(agent.provider);
+        if (!provider) continue;
+        const sid = agent.persistence?.sessionId?.trim();
+        if (sid) knownHandles.add(sessionHandleKey(provider, sid));
+        const nativeHandle = agent.persistence?.nativeHandle?.trim();
+        if (nativeHandle) knownHandles.add(sessionHandleKey(provider, nativeHandle));
+      }
+
+      // Build unified Claude remote candidates (preferring live session metadata when present).
+      const claudeCandidates = new Map<string, DiscoveredRemoteSession>();
+      for (const item of transcriptClaudeSessions) {
+        claudeCandidates.set(item.sessionId, item);
+      }
+      for (const rec of activeClaudeRecords) {
+        if (!rec.bridgeSessionId && rec.entrypoint !== "remote-control") continue;
+        const prev = claudeCandidates.get(rec.sessionId);
+        const cwd = rec.cwd ?? prev?.cwd ?? null;
+        if (!cwd) continue;
+        claudeCandidates.set(rec.sessionId, {
+          provider: "claude",
+          sessionId: rec.sessionId,
+          cwd,
+          accountHome: rec.accountHome,
+          bridgeSessionId: rec.bridgeSessionId ?? prev?.bridgeSessionId ?? null,
+          sessionUrl: rec.sessionUrl ?? prev?.sessionUrl ?? null,
+          activePid: rec.alive ? rec.pid : null,
+          updatedAtMs: Math.max(rec.updatedAtMs, prev?.updatedAtMs ?? 0),
+        });
+      }
+
+      // Build Codex remote candidates from isolated shared daemons, starting them when the
+      // shared daemon is enabled (imported agents would attach to it anyway).
+      const codexCandidates = new Map<string, DiscoveredRemoteSession>();
+      const codexHomes = this.getCodexHomes();
+      const startCodexDaemon =
+        this.settings.codexSharedDaemonEnabled || this.settings.codexRemoteControlEnabled;
+      for (const home of codexHomes) {
+        const daemon = await (startCodexDaemon
+          ? this.codexDaemon.ensureDaemon({
+              codexHome: home,
+              remoteControlEnabled: this.settings.codexRemoteControlEnabled,
+            })
+          : this.codexDaemon.probeDaemon(home)
+        ).catch((err: unknown) => {
+          this.log("warn", `Codex import: daemon check failed for ${home}: ${String(err)}`);
+          return null;
+        });
+        if (!daemon) continue;
+        if (!daemon.running || daemon.isolationWarning || daemon.socketPathTooLong) {
+          this.log(
+            "info",
+            `Codex import: skipping ${home}: ${
+              daemon.isolationWarning ??
+              (daemon.socketPathTooLong ? "socket path too long" : null) ??
+              daemon.error ??
+              "shared daemon not running"
+            }`,
+          );
+          continue;
+        }
+        const discovered = await discoverCodexRemoteThreads({
+          accountHome: daemon.accountHome,
+          socketPath: daemon.socketPath,
+          connectSocket: this.codexSocketConnectorFn,
+        }).catch((err: unknown) => {
+          this.log("warn", `Codex import: listing threads failed for ${home}: ${String(err)}`);
+          return [];
+        });
+        for (const item of discovered) {
+          codexCandidates.set(item.sessionId, item);
+        }
+      }
+
+      const allCandidates = [...claudeCandidates.values(), ...codexCandidates.values()].sort(
+        (a, b) => b.updatedAtMs - a.updatedAtMs,
+      );
+
+      for (const candidate of allCandidates) {
+        const key = sessionHandleKey(candidate.provider, candidate.sessionId);
+        if (knownHandles.has(key) || this.settledImportHandles.has(key)) {
+          continue;
+        }
+
+        if (!(await isExistingDirectory(candidate.cwd))) {
+          continue;
+        }
+
+        // Never spawn a second `claude --resume` against an external Claude process that is still running.
+        if (candidate.provider === "claude" && candidate.activePid !== null) {
+          skippedActiveExternalCount += 1;
+          continue;
+        }
+
+        const cwdLookupKey = `${candidate.provider}\0${path.resolve(candidate.cwd)}`;
+        this.importingCandidatesByCwd.set(cwdLookupKey, candidate);
+        let outcome: Awaited<ReturnType<PaseoImportExecutor>>;
+        try {
+          outcome = await this.importExecutorFn({
+            provider: candidate.provider,
+            sessionId: candidate.sessionId,
+            cwd: candidate.cwd,
+          });
+        } finally {
+          if (this.importingCandidatesByCwd.get(cwdLookupKey) === candidate) {
+            this.importingCandidatesByCwd.delete(cwdLookupKey);
+          }
+        }
+
+        if (outcome.status === "already_imported") {
+          this.settledImportHandles.add(key);
+          knownHandles.add(key);
+          continue;
+        }
+
+        if (outcome.status === "failed") {
+          this.log(
+            "warn",
+            `Failed importing ${candidate.provider} remote session ${candidate.sessionId}: ${outcome.error}`,
+          );
+          continue;
+        }
+
+        this.settledImportHandles.add(key);
+        knownHandles.add(key);
+
+        let resolvedAgentId = outcome.agentId;
+        let resolvedWorkspaceId: string | null = null;
+
+        if (this.paseo && resolvedAgentId) {
+          const refreshed = await this.paseo.agents
+            .ref(resolvedAgentId)
+            .refresh()
+            .catch(() => null);
+          if (refreshed?.agent) {
+            resolvedWorkspaceId = refreshed.agent.workspaceId ?? null;
+          }
+        } else if (this.paseo) {
+          const refreshedList = await this.paseo.agents.list().catch(() => null);
+          const matched = refreshedList?.entries.find(
+            (e) =>
+              normalizeRemoteProvider(e.agent.provider) === candidate.provider &&
+              (e.agent.persistence?.sessionId === candidate.sessionId ||
+                e.agent.persistence?.nativeHandle === candidate.sessionId),
+          );
+          if (matched) {
+            resolvedAgentId = matched.agent.id;
+            resolvedWorkspaceId = matched.agent.workspaceId ?? null;
+          }
+        }
+
+        if (resolvedAgentId) {
+          importedAgentIds.push(resolvedAgentId);
+          const prev = this.agents.get(resolvedAgentId);
+          const next = this.createBaseAgentState(resolvedAgentId, candidate.provider, {
+            ...prev,
+            workspaceId: resolvedWorkspaceId ?? prev?.workspaceId ?? null,
+            status:
+              prev?.status === "connected" || prev?.status === "connecting"
+                ? prev.status
+                : "disconnected",
+            enabled: prev?.enabled ?? false,
+            isRemoteSession: true,
+            bridgeSessionId: candidate.bridgeSessionId ?? prev?.bridgeSessionId ?? null,
+            sessionUrl: candidate.sessionUrl ?? prev?.sessionUrl ?? null,
+            accountHome: candidate.accountHome,
+            accountLabel:
+              candidate.provider === "claude"
+                ? deriveClaudeAccountLabel(candidate.accountHome)
+                : codexAccountLabel(candidate.accountHome),
+            updatedAt: new Date().toISOString(),
+          });
+          this.setAgentState(next);
+          this.persistAgentMetadataFireAndForget(next);
+        }
+      }
+
+      this.lastImport = {
+        lastImportAt: new Date().toISOString(),
+        importedCount: importedAgentIds.length,
+        skippedActiveExternalCount,
+        error: null,
+      };
+      this.notifyListeners();
+
+      const parts: string[] = [];
+      if (importedAgentIds.length > 0) {
+        parts.push(`Imported ${importedAgentIds.length} remote session(s) into Paseo.`);
+      } else {
+        parts.push("No new unimported remote sessions found.");
+      }
+      if (skippedActiveExternalCount > 0) {
+        parts.push(
+          `Skipped ${skippedActiveExternalCount} externally running Claude session(s) until their external process exits.`,
+        );
+      }
+
+      return {
+        ok: true,
+        importedCount: importedAgentIds.length,
+        skippedActiveExternalCount,
+        importedAgentIds,
+        message: parts.join(" "),
+        snapshot: this.getSnapshot(),
+      };
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      this.lastImport = {
+        lastImportAt: new Date().toISOString(),
+        importedCount: importedAgentIds.length,
+        skippedActiveExternalCount,
+        error: errMsg,
+      };
+      this.notifyListeners();
+      return {
+        ok: false,
+        importedCount: importedAgentIds.length,
+        skippedActiveExternalCount,
+        importedAgentIds,
+        message: errMsg,
+        snapshot: this.getSnapshot(),
+      };
+    }
   }
 
   private createBaseAgentState(
@@ -798,6 +1424,7 @@ export class RemoteSessionsService {
       provider,
       status: "disabled",
       enabled: false,
+      isRemoteSession: false,
       canToggle: provider === "claude",
       sessionUrl: null,
       connectUrl: null,
@@ -830,6 +1457,8 @@ export class RemoteSessionsService {
           provider: state.provider,
           status: state.status,
           enabled: state.enabled,
+          isRemoteSession: state.isRemoteSession,
+          bridgeSessionId: state.bridgeSessionId,
           sessionUrl: state.sessionUrl,
           accountLabel: state.accountLabel,
           codexSharedDaemonActive: state.codexSharedDaemonActive,
