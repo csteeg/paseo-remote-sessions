@@ -1,5 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { importRemoteSessionsRpc, setAgentRemoteControlRpc } from "./shared/rpc";
+import { contributeWorkspaceHeaderButtons } from "./client/header-button";
 import { RemoteSessionsSettingsScreen } from "./client/settings-screen";
 import { createRemoteSessionsStore } from "./client/store";
 import { openExternal } from "./client/web";
@@ -29,6 +30,12 @@ export default function contribute(client: PluginClientContext) {
           Component: createWorkspaceRowBadgeComponent(store),
         })
       : () => {};
+
+  const removeHeaderButtons = contributeWorkspaceHeaderButtons(
+    client,
+    store,
+    openSettings,
+  );
 
   const removeOpenSettingsCommand = client.addCommandCenterItem({
     id: "open-settings",
@@ -80,6 +87,7 @@ export default function contribute(client: PluginClientContext) {
     removeToggleClaudeCommand();
     removeImportRemoteSessionsCommand();
     removeOpenSettingsCommand();
+    removeHeaderButtons();
     removeWorkspaceBadge();
     removeSettings();
     store.stop();

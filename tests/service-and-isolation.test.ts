@@ -457,6 +457,205 @@ describe("Workspace row badge state selection", () => {
       )?.tone,
     ).toBe("danger");
   });
+
+  it("registers, updates in place, and removes workspace header buttons as remote session state changes", async () => {
+    vi.doMock("react-native", () => ({
+      View: "View",
+      Text: "Text",
+      Pressable: "Pressable",
+      Linking: { openURL: vi.fn() },
+      Platform: { OS: "web" },
+    }));
+
+    const {
+      contributeWorkspaceHeaderButtons,
+      resolveBadgeToneColor,
+      selectWorkspaceRemoteAgents,
+    } = await import("../client/header-button");
+    const { DEFAULT_REMOTE_SESSIONS_SETTINGS } = await import("../shared/settings");
+
+    const base = {
+      provider: "claude" as const,
+      enabled: true,
+      isRemoteSession: false,
+      canToggle: true,
+      sessionUrl: "https://claude.ai/code/session_01TEST",
+      connectUrl: null,
+      bridgeSessionId: "session_01TEST",
+      accountLabel: "Default Claude (~/.claude)",
+      accountHome: "/tmp/claude",
+      codexSocketPath: null,
+      codexServerName: null,
+      codexEnvironmentId: null,
+      codexSharedDaemonActive: false,
+      pairingStatus: null,
+      error: null,
+      updatedAt: "2026-12-05T10:00:00Z",
+    };
+
+    const sessions = selectWorkspaceRemoteAgents(
+      {
+        ignoredLocal: {
+          ...base,
+          agentId: "local-1",
+          workspaceId: "ws-1",
+          status: "disabled",
+          enabled: false,
+          isRemoteSession: false,
+        },
+        importedIdle: {
+          ...base,
+          agentId: "imp-1",
+          workspaceId: "ws-1",
+          status: "disconnected",
+          enabled: false,
+          isRemoteSession: true,
+          updatedAt: "2026-12-05T10:01:00Z",
+        },
+        liveConnected: {
+          ...base,
+          agentId: "live-1",
+          workspaceId: "ws-1",
+          status: "connected",
+          isRemoteSession: true,
+          updatedAt: "2026-12-05T09:59:00Z",
+        },
+        otherWorkspace: {
+          ...base,
+          agentId: "other-1",
+          workspaceId: "ws-2",
+          status: "connected",
+          isRemoteSession: true,
+        },
+      },
+      "ws-1",
+    );
+    expect(sessions.map((s) => s.agentId)).toEqual(["live-1", "imp-1"]);
+
+    const fakeTheme = {
+      colors: {
+        surface0: "#000",
+        surface1: "#111",
+        surface2: "#222",
+        border: "#333",
+        foreground: "#fff",
+        foregroundMuted: "#888",
+        accent: "#3b82f6",
+        accentForeground: "#fff",
+        statusSuccess: "#22c55e",
+        statusWarning: "#f59e0b",
+        statusDanger: "#ef4444",
+      },
+    };
+    expect(resolveBadgeToneColor("success", fakeTheme, "#999")).toBe("#22c55e");
+    expect(resolveBadgeToneColor("info", fakeTheme, "#999")).toBe("#3b82f6");
+    expect(resolveBadgeToneColor("danger", fakeTheme, "#999")).toBe("#ef4444");
+    expect(resolveBadgeToneColor("muted", fakeTheme, "#999")).toBe("#999");
+
+    const listeners = new Set<() => void>();
+    let currentAgents: Record<string, typeof base & { agentId: string; workspaceId: string | null; status: "disabled" | "connecting" | "connected" | "disconnected" | "unsupported" | "error" }> = {
+      a1: { ...base, agentId: "a1", workspaceId: "ws-1", status: "connecting" },
+      a2: { ...base, agentId: "a2", workspaceId: "ws-local", status: "disabled", enabled: false },
+    };
+
+    const fakeStore = {
+      getSnapshot: () => ({
+        settings: DEFAULT_REMOTE_SESSIONS_SETTINGS,
+        agents: currentAgents,
+        codexDaemons: {},
+        lastImport: {
+          lastImportAt: null,
+          importedCount: 0,
+          skippedActiveExternalCount: 0,
+          error: null,
+        },
+        zeroSubDetected: false,
+        nodeAvailable: true,
+        nodeError: null,
+      }),
+      subscribe: (fn: () => void) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      refresh: async () => {},
+      start: () => {},
+      stop: () => {},
+    };
+
+    const added: Array<{
+      workspaceId: string;
+      title: string;
+      updates: Array<Record<string, unknown>>;
+      removed: number;
+    }> = [];
+
+    const fakeClient = {
+      addHeaderButton(input: { workspaceId: string; button: { title: string } }) {
+        const record = {
+          workspaceId: input.workspaceId,
+          title: input.button.title,
+          updates: [] as Array<Record<string, unknown>>,
+          removed: 0,
+        };
+        added.push(record);
+        return {
+          update(patch: Record<string, unknown>) {
+            record.updates.push(patch);
+            if (typeof patch.title === "string") record.title = patch.title;
+          },
+          remove() {
+            record.removed += 1;
+          },
+        };
+      },
+    } as unknown as Parameters<typeof contributeWorkspaceHeaderButtons>[0];
+
+    const cleanup = contributeWorkspaceHeaderButtons(fakeClient, fakeStore, () => {});
+    expect(added).toHaveLength(1);
+    expect(added[0]?.workspaceId).toBe("ws-1");
+    expect(added[0]?.title).toBe("Remote Control connecting");
+
+    // Transition connecting -> connected updates existing registration in place without re-adding
+    currentAgents = {
+      a1: { ...base, agentId: "a1", workspaceId: "ws-1", status: "connected" },
+    };
+    listeners.forEach((fn) => fn());
+    expect(added).toHaveLength(1);
+    expect(added[0]?.updates).toEqual([{ title: "Remote Control connected" }]);
+    expect(added[0]?.removed).toBe(0);
+
+    // Disabling non-imported remote state removes the header button
+    currentAgents = {
+      a1: {
+        ...base,
+        agentId: "a1",
+        workspaceId: "ws-1",
+        status: "disabled",
+        enabled: false,
+        isRemoteSession: false,
+      },
+    };
+    listeners.forEach((fn) => fn());
+    expect(added[0]?.removed).toBe(1);
+
+    // Re-importing or reconnecting adds again, and plugin cleanup removes remaining buttons
+    currentAgents = {
+      a1: {
+        ...base,
+        agentId: "a1",
+        workspaceId: "ws-1",
+        status: "disconnected",
+        enabled: false,
+        isRemoteSession: true,
+      },
+    };
+    listeners.forEach((fn) => fn());
+    expect(added).toHaveLength(2);
+    expect(added[1]?.title).toBe("Remote session");
+
+    cleanup();
+    expect(added[1]?.removed).toBe(1);
+  });
 });
 
 describe("Existing remote session discovery, hydration, and import", () => {
