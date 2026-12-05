@@ -1,7 +1,19 @@
 {
   "id": "paseo-remote-sessions",
   "name": "Remote Sessions",
-  "media": [],
+  "description": "Control Paseo Claude Code and Codex sessions from official Anthropic and OpenAI Remote Control apps on one shared runtime.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/listing-01-overview.png",
+    "assets/listing-02-settings.png",
+    "assets/listing-03-architecture.png"
+  ],
+  "translations": {
+    "zh-CN": {
+      "name": "远程会话",
+      "description": "在单一共享运行时与对话上下文中，通过 Anthropic 与 OpenAI 官方远程控制客户端操作 Paseo 的 Claude Code 和 Codex 会话。"
+    }
+  },
   "requirements": {
     "paseo": ">=0.19.0"
   }

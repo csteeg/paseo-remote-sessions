@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B132B"/>
+      <stop offset="50%" stop-color="#133B5C"/>
+      <stop offset="100%" stop-color="#0D7369"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="56%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="46%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E6EEF6"/>
+    </linearGradient>
+    <linearGradient id="phoneBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#16243D"/>
+      <stop offset="100%" stop-color="#0B1324"/>
+    </linearGradient>
+    <linearGradient id="waveGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <filter id="shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#020617" flood-opacity="0.42"/>
+    </filter>
+    <clipPath id="squircle">
+      <rect x="16" y="16" width="480" height="480" rx="112"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#squircle)">
+    <!-- Background -->
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow)"/>
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#shine)"/>
+
+    <!-- Local Paseo session card (left) -->
+    <g filter="url(#shadow)">
+      <rect x="68" y="150" width="212" height="212" rx="34" fill="url(#cardBg)"/>
+      <!-- Header traffic dots -->
+      <circle cx="106" cy="188" r="7.5" fill="#94A3B8"/>
+      <circle cx="130" cy="188" r="7.5" fill="#94A3B8"/>
+      <!-- Live status pill on window -->
+      <rect x="212" y="178" width="40" height="20" rx="10" fill="#D1FAE5"/>
+      <circle cx="232" cy="188" r="5.5" fill="#10B981"/>
+      <!-- Terminal prompt chevron + code bars -->
+      <path d="M104 238 L128 258 L104 278" fill="none" stroke="#0F766E" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="146" y="250" width="96" height="16" rx="8" fill="#0F172A"/>
+      <rect x="102" y="302" width="132" height="15" rx="7.5" fill="#64748B" fill-opacity="0.65"/>
+    </g>
+
+    <!-- Remote mobile/web client (right) -->
+    <g filter="url(#shadow)">
+      <rect x="330" y="128" width="114" height="256" rx="30" fill="url(#phoneBg)" stroke="#7DD3FC" stroke-opacity="0.55" stroke-width="5"/>
+      <!-- Speaker notch -->
+      <rect x="369" y="150" width="36" height="6" rx="3" fill="#475569"/>
+      <!-- Synced chat bubbles on mobile -->
+      <rect x="352" y="186" width="70" height="24" rx="10" fill="#1E3A5F"/>
+      <rect x="352" y="224" width="70" height="44" rx="12" fill="#0F766E" fill-opacity="0.45" stroke="#34D399" stroke-opacity="0.7" stroke-width="2.5"/>
+      <circle cx="370" cy="246" r="6" fill="#34D399"/>
+      <rect x="384" y="241" width="26" height="10" rx="5" fill="#E2E8F0"/>
+      <!-- Bottom home indicator -->
+      <rect x="367" y="362" width="40" height="5" rx="2.5" fill="#64748B"/>
+    </g>
+
+    <!-- Central Radio / Remote bridge badge overlapping cleanly -->
+    <g filter="url(#shadow)">
+      <circle cx="298" cy="256" r="52" fill="#0B172A" stroke="#34D399" stroke-width="5"/>
+      <!-- Lucide Radio icon geometry centered at (298, 256) -->
+      <circle cx="298" cy="256" r="9" fill="#34D399"/>
+      <path d="M281 239 A 24 24 0 0 0 281 273" fill="none" stroke="url(#waveGrad)" stroke-width="6.5" stroke-linecap="round"/>
+      <path d="M315 239 A 24 24 0 0 1 315 273" fill="none" stroke="url(#waveGrad)" stroke-width="6.5" stroke-linecap="round"/>
+      <path d="M269 227 A 41 41 0 0 0 269 285" fill="none" stroke="url(#waveGrad)" stroke-width="6.5" stroke-linecap="round" stroke-opacity="0.85"/>
+      <path d="M327 227 A 41 41 0 0 1 327 285" fill="none" stroke="url(#waveGrad)" stroke-width="6.5" stroke-linecap="round" stroke-opacity="0.85"/>
+    </g>
+  </g>
+
+  <!-- Subtle outer squircle border -->
+  <rect x="17" y="17" width="478" height="478" rx="111" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="2"/>
+</svg>

@@ -1,20 +1,35 @@
 {
   "name": "paseo-remote-sessions",
   "version": "0.1.0",
-  "description": "Operate Paseo Claude Code and Codex sessions from official Anthropic and OpenAI Remote Control clients",
+  "description": "Control Paseo Claude Code and Codex sessions from official Anthropic and OpenAI Remote Control apps on one shared runtime.",
   "license": "MIT",
   "private": true,
   "repository": {
     "type": "git",
-    "url": "https://github.com/csteeg/paseo-remote-sessions.git"
+    "url": "git+https://github.com/csteeg/paseo-remote-sessions.git"
   },
+  "homepage": "https://github.com/csteeg/paseo-remote-sessions#readme",
+  "bugs": {
+    "url": "https://github.com/csteeg/paseo-remote-sessions/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "remote-control",
+    "remote-sessions",
+    "claude-code",
+    "codex",
+    "zerosub"
+  ],
   "files": [
     "LICENSE",
     "README.md",
     "paseo-plugin.json",
     "OVERVIEW.md",
+    "OVERVIEW.*.md",
     "index.client.tsx",
     "index.server.ts",
+    "assets/",
     "client/",
     "server/",
     "shared/"
