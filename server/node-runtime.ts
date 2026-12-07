@@ -1,8 +1,7 @@
-import { access, mkdir, rename, stat, writeFile } from "node:fs/promises";
+import { access, mkdtemp, stat, writeFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
 import { WRAPPER_SCRIPT_HASH, WRAPPER_SCRIPT_SOURCE } from "./generated/wrapper-source";
 
 export interface NodeRuntimeResolution {
@@ -90,33 +89,14 @@ export async function resolveNodeExecutable(
 }
 
 /**
- * Materializes the bundled launch wrapper script atomically to a deterministic content-hashed path
- * inside the OS temp directory so it works identically for local, Git, and npm plugin installs.
+ * Writes the bundled launch wrapper script into a fresh private (0700) directory created by
+ * mkdtemp, using an exclusive create, so a pre-existing file in a shared temp dir is never reused.
  */
 export async function ensureMaterializedWrapperScript(
-  baseDir: string = path.join(os.tmpdir(), "paseo-remote-sessions"),
+  parentDir: string = os.tmpdir(),
 ): Promise<string> {
-  await mkdir(baseDir, { recursive: true, mode: 0o700 });
-  const targetPath = path.join(baseDir, `launch-wrapper-${WRAPPER_SCRIPT_HASH}.mjs`);
-  try {
-    const info = await stat(targetPath);
-    if (info.isFile() && info.size === Buffer.byteLength(WRAPPER_SCRIPT_SOURCE, "utf8")) {
-      return targetPath;
-    }
-  } catch {
-    // materialize below
-  }
-
-  const tempPath = `${targetPath}.${randomBytes(4).toString("hex")}.tmp`;
-  await writeFile(tempPath, WRAPPER_SCRIPT_SOURCE, { encoding: "utf8", mode: 0o600 });
-  try {
-    await rename(tempPath, targetPath);
-  } catch {
-    // Another process may have materialized the exact same content-hashed file concurrently.
-    const info = await stat(targetPath).catch(() => null);
-    if (!info?.isFile()) {
-      throw new Error(`Failed to materialize launch wrapper at ${targetPath}`);
-    }
-  }
+  const dir = await mkdtemp(path.join(parentDir, "paseo-remote-sessions-"));
+  const targetPath = path.join(dir, `launch-wrapper-${WRAPPER_SCRIPT_HASH}.mjs`);
+  await writeFile(targetPath, WRAPPER_SCRIPT_SOURCE, { encoding: "utf8", mode: 0o600, flag: "wx" });
   return targetPath;
 }
