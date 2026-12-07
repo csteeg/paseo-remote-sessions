@@ -8,10 +8,14 @@ import {
   ensureReplayUserMessagesFlag,
   type ClaudeRemoteControlUpdate,
 } from "../server/wrapper/claude-proxy";
-import { classifyWrappedProcess, JsonLineSplitter } from "../server/wrapper/protocol";
+import {
+  classifyWrappedProcess,
+  CONTROL_TOKEN_ENV,
+  JsonLineSplitter,
+  type WrapperToServerMessage,
+} from "../server/wrapper/protocol";
 import { ensureMaterializedWrapperScript } from "../server/node-runtime";
 import { WrapperControlServer } from "../server/control-server";
-import type { WrapperToServerMessage } from "../server/wrapper/protocol";
 
 describe("JsonLineSplitter", () => {
   it("handles JSON lines split across chunks and multi-byte UTF-8 boundaries", () => {
@@ -441,6 +445,7 @@ describe("Bundled launch wrapper process (fake Claude + passthrough)", () => {
 const readline = require("node:readline");
 process.stderr.write("FAKE_STDERR_LINE:" + process.env.CLAUDE_CONFIG_DIR + "\\n");
 process.stderr.write("HAS_REPLAY:" + process.argv.includes("--replay-user-messages") + "\\n");
+process.stderr.write("HAS_CONTROL_TOKEN:" + Boolean(process.env.${CONTROL_TOKEN_ENV}) + "\\n");
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   const msg = JSON.parse(line);
@@ -482,6 +487,7 @@ rl.on("line", (line) => {
     try {
       const wrapperPath = await ensureMaterializedWrapperScript(dir);
       const customClaudeConfig = path.join(dir, "acct-alpha");
+      const controlToken = controlServer.issueAgentToken("agent-test-1", "claude");
 
       const child = spawn(
         process.execPath,
@@ -506,6 +512,7 @@ rl.on("line", (line) => {
           cwd: dir,
           env: {
             ...process.env,
+            [CONTROL_TOKEN_ENV]: controlToken,
             CLAUDE_CONFIG_DIR: customClaudeConfig,
             CLAUDE_SECURESTORAGE_CONFIG_DIR: customClaudeConfig,
           },
@@ -555,6 +562,7 @@ rl.on("line", (line) => {
       expect(exitCode).toBe(42);
       expect(stderr).toContain(`FAKE_STDERR_LINE:${customClaudeConfig}`);
       expect(stderr).toContain("HAS_REPLAY:true");
+      expect(stderr).toContain("HAS_CONTROL_TOKEN:false");
 
       const parentMsgs = stdout
         .trim()

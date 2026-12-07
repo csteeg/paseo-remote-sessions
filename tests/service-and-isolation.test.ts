@@ -1,4 +1,5 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +11,7 @@ import {
   type CodexCommandRunner,
 } from "../server/codex-daemon";
 import { RemoteSessionsService } from "../server/service";
+import { CONTROL_TOKEN_ENV } from "../server/wrapper/protocol";
 
 function makeOpenRequest(
   overrides: Partial<PluginSessionOpenRequest> = {},
@@ -335,7 +337,8 @@ describe("RemoteSessionsService hooks and ZeroSub compatibility", () => {
     expect(wrapped?.wrap).toContain("--mode");
     expect(wrapped?.wrap).toContain("claude");
     expect(wrapped?.wrap).toContain("--auto-enable");
-    expect(wrapped?.env).toEqual({ CUSTOM_VAR: "keep-me" });
+    expect(wrapped?.env.CUSTOM_VAR).toBe("keep-me");
+    expect(wrapped?.env[CONTROL_TOKEN_ENV]).toMatch(/^[a-f0-9]{64}$/);
     expect(service.getSnapshot().zeroSubDetected).toBe(false);
 
     // Eligible Claude session with ZeroSub env -> preserves ZeroSub env and detects ZeroSub!
@@ -387,6 +390,97 @@ describe("RemoteSessionsService hooks and ZeroSub compatibility", () => {
     expect(service.getSnapshot().agents["agent-failover"]?.accountLabel).toBe("Account B");
     expect(service.getSnapshot().agents["agent-failover"]?.status).toBe("connecting");
     expect(service.getSnapshot().agents["agent-failover"]?.workspaceId).toBe("ws-1");
+  });
+
+  it("rejects codex_prepare over the control socket when shared Codex is disabled and rejects pairing when Codex Remote Control is disabled", async () => {
+    const runnerCalls: Array<readonly string[]> = [];
+    const codexDaemon = new CodexDaemonManager({
+      platform: "linux",
+      runner: async (_cmd, args) => {
+        runnerCalls.push(args);
+        return { code: 0, stdout: "{}", stderr: "", timedOut: false };
+      },
+    });
+    const service = new RemoteSessionsService({
+      codexDaemon,
+      resolveNode: async () => ({ nodePath: process.execPath, error: null }),
+      materializeWrapper: async () => path.resolve("fake-wrapper.mjs"),
+    });
+    services.push(service);
+
+    // Pairing is rejected when codexRemoteControlEnabled is false.
+    const pairingDisabled = await service.startCodexPairing({});
+    expect(pairingDisabled.ok).toBe(false);
+    expect(pairingDisabled.message).toMatch(/Remote Control for Codex/i);
+    expect(runnerCalls).toHaveLength(0);
+
+    // Enable shared Codex briefly to obtain an authenticated launch token, then disable it
+    // before the wrapper sends codex_prepare.
+    service.setSettingsForTest({ codexSharedDaemonEnabled: true, codexRemoteControlEnabled: false });
+    const wrapped = await service.onAgentOpenBefore(
+      makeOpenRequest({
+        agentId: "agent-codex-disabled",
+        provider: "codex",
+      }),
+    );
+    expect(wrapped).toBeDefined();
+    const token = wrapped!.env[CONTROL_TOKEN_ENV];
+    expect(token).toMatch(/^[a-f0-9]{64}$/);
+
+    // Disable shared Codex before codex_prepare arrives.
+    service.setSettingsForTest({ codexSharedDaemonEnabled: false, codexRemoteControlEnabled: false });
+
+    const reply = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const socket = net.createConnection({ path: service.getControlPipePath() });
+      let buf = "";
+      socket.on("error", reject);
+      socket.on("connect", () => {
+        socket.write(
+          `${JSON.stringify({
+            type: "hello",
+            authToken: token,
+            agentId: "agent-codex-disabled",
+            provider: "codex",
+            pid: process.pid,
+            accountHome: path.resolve(".codex"),
+          })}\n`,
+        );
+        socket.write(
+          `${JSON.stringify({
+            type: "codex_prepare",
+            requestId: "req-disabled-1",
+            agentId: "agent-codex-disabled",
+            codexHome: path.resolve(".codex"),
+            codexSqliteHome: null,
+            processBoundEnvKeys: [],
+            args: ["app-server"],
+          })}\n`,
+        );
+      });
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line) {
+            const parsed = JSON.parse(line) as Record<string, unknown>;
+            if (parsed.type === "codex_ready") {
+              socket.destroy();
+              resolve(parsed);
+              return;
+            }
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+    });
+
+    expect(reply.type).toBe("codex_ready");
+    expect(reply.requestId).toBe("req-disabled-1");
+    expect(reply.socketPath).toBeNull();
+    expect(String(reply.fallbackReason)).toMatch(/disabled/i);
+    expect(runnerCalls).toHaveLength(0);
   });
 });
 

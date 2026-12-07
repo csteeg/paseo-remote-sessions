@@ -6,6 +6,7 @@ import { runClaudeWrappedProcess } from "./claude-proxy";
 import { runCodexBridgeProcess, spawnTransparentFallback } from "./codex-bridge";
 import {
   classifyWrappedProcess,
+  CONTROL_TOKEN_ENV,
   JsonLineSplitter,
   type ServerToWrapperMessage,
   type WrapperMode,
@@ -82,6 +83,7 @@ class ControlPipeClient {
   private readonly splitter = new JsonLineSplitter();
   private readonly queued: string[] = [];
   private commandHandler: ((message: ServerToWrapperMessage) => void) | null = null;
+  private disconnectHandler: (() => void) | null = null;
   private closed = false;
   private keepAlive = false;
 
@@ -102,6 +104,10 @@ class ControlPipeClient {
 
   onMessage(handler: (message: ServerToWrapperMessage) => void): void {
     this.commandHandler = handler;
+  }
+
+  onDisconnect(handler: (() => void) | null): void {
+    this.disconnectHandler = handler;
   }
 
   send(message: WrapperToServerMessage): void {
@@ -156,9 +162,11 @@ class ControlPipeClient {
     socket.on("error", () => {
       // Control channel is best-effort; never fail the provider session if it disconnects.
       this.socket = null;
+      this.disconnectHandler?.();
     });
     socket.on("close", () => {
       if (this.socket === socket) this.socket = null;
+      this.disconnectHandler?.();
     });
   }
 }
@@ -202,6 +210,10 @@ function exitWithChildResult(result: { code: number | null; signal: NodeJS.Signa
 }
 
 async function main(): Promise<void> {
+  // Read and immediately strip the control auth token so child/passthrough processes never inherit it.
+  const controlToken = process.env[CONTROL_TOKEN_ENV]?.trim() || null;
+  delete process.env[CONTROL_TOKEN_ENV];
+
   const parsed = parseWrapperArgs(process.argv.slice(2));
   const classification = classifyWrappedProcess(
     parsed.mode,
@@ -215,7 +227,7 @@ async function main(): Promise<void> {
     exitWithChildResult(result);
   }
 
-  const control = new ControlPipeClient(parsed.controlPipe);
+  const control = new ControlPipeClient(parsed.controlPipe && controlToken ? parsed.controlPipe : null);
   const log = (level: "debug" | "info" | "warn" | "error", message: string) => {
     if (level === "debug" && !parsed.diagnostic) return;
     control.send({ type: "log", agentId: parsed.agentId, level, message });
@@ -225,6 +237,7 @@ async function main(): Promise<void> {
     const home = resolveEffectiveClaudeHome();
     control.send({
       type: "hello",
+      authToken: controlToken ?? undefined,
       agentId: parsed.agentId,
       provider: "claude",
       pid: process.pid,
@@ -275,6 +288,7 @@ async function main(): Promise<void> {
     const home = resolveEffectiveCodexHome();
     control.send({
       type: "hello",
+      authToken: controlToken ?? undefined,
       agentId: parsed.agentId,
       provider: "codex",
       pid: process.pid,
@@ -290,7 +304,7 @@ async function main(): Promise<void> {
     let environmentId: string | null = null;
     let bufferedTitle: string | null = null;
 
-    if (!socketPath && !fallbackReason && parsed.controlPipe) {
+    if (!socketPath && !fallbackReason && parsed.controlPipe && controlToken) {
       const prepResult = await requestCodexPrepare(
         control,
         {
@@ -407,6 +421,7 @@ function requestCodexPrepare(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      control.onDisconnect(null);
       control.unref();
       resolve(value);
     };
@@ -417,6 +432,13 @@ function requestCodexPrepare(
         fallbackReason: "Timed out preparing shared Codex daemon",
       });
     }, 30_000);
+
+    control.onDisconnect(() => {
+      done({
+        socketPath: null,
+        fallbackReason: "Control channel disconnected before shared Codex daemon was ready",
+      });
+    });
 
     control.onMessage((message) => {
       if (message.type === "rename_session") {

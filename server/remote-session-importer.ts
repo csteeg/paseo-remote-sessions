@@ -91,7 +91,7 @@ function asNonEmptyString(value: unknown): string | null {
 export function claudeBridgeSessionUrl(bridgeSessionId: string | null | undefined): string | null {
   const id = asNonEmptyString(bridgeSessionId);
   if (!id) return null;
-  return `https://claude.ai/code/${id}`;
+  return `https://claude.ai/code/${encodeURIComponent(id)}`;
 }
 
 export async function isExistingDirectory(dirPath: string): Promise<boolean> {
@@ -508,10 +508,17 @@ export const defaultPaseoImportExecutor: PaseoImportExecutor = async ({
   sessionId,
   cwd,
 }) => {
+  if (!sessionId || sessionId.startsWith("-") || /[\0\r\n]/.test(sessionId)) {
+    return {
+      status: "failed",
+      agentId: null,
+      error: "Invalid session identifier.",
+    };
+  }
   try {
     const { stdout } = await execCommand(
       "paseo",
-      ["agent", "import", "--provider", provider, "--cwd", cwd, sessionId, "--json"],
+      ["agent", "import", "--provider", provider, "--cwd", cwd, "--json", "--", sessionId],
       {
         env: process.env,
         timeout: 60_000,

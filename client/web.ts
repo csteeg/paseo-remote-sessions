@@ -4,6 +4,9 @@ import { Linking, Platform } from "react-native";
 declare const window: { open(url: string, target: string, features: string): unknown };
 
 export async function openExternal(url: string): Promise<void> {
+  if (!/^https:\/\//i.test(url.trim())) {
+    return;
+  }
   if (Platform.OS === "web") {
     window.open(url, "_blank", "noopener,noreferrer");
     return;

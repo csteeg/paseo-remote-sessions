@@ -4,6 +4,8 @@ import type { RemoteSessionStatus } from "../../shared/model";
 
 export type WrapperMode = "claude" | "codex";
 
+export const CONTROL_TOKEN_ENV = "PASEO_REMOTE_SESSIONS_CONTROL_TOKEN";
+
 export interface WrappedProcessTarget {
   kind: "claude_stream_json" | "codex_app_server" | "passthrough";
   reason: string;
@@ -168,6 +170,7 @@ export function classifyWrappedProcess(
 export type WrapperToServerMessage =
   | {
       type: "hello";
+      authToken?: string;
       agentId: string;
       provider: WrapperMode;
       pid: number;

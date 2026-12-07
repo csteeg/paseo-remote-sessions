@@ -48,9 +48,10 @@ import {
   type ProcessAliveChecker,
 } from "./remote-session-importer";
 import { checkCodexLaunchCompatibility } from "./wrapper/codex-bridge";
-import type {
-  ServerToWrapperMessage,
-  WrapperToServerMessage,
+import {
+  CONTROL_TOKEN_ENV,
+  type ServerToWrapperMessage,
+  type WrapperToServerMessage,
 } from "./wrapper/protocol";
 
 export interface RemoteSessionsServiceOptions {
@@ -545,13 +546,19 @@ export class RemoteSessionsService {
     });
     this.setAgentState(initialState);
 
+    const controlToken = this.controlServer.issueAgentToken(request.agentId, request.provider);
     return {
       ...request,
+      env: {
+        ...request.env,
+        [CONTROL_TOKEN_ENV]: controlToken,
+      },
       wrap,
     };
   }
 
   onAgentClosed(agentId: string): void {
+    this.controlServer.revokeAgentToken(agentId);
     this.codexDaemon.detachAgent(agentId);
     const existing = this.agents.get(agentId);
     if (!existing) return;
@@ -566,6 +573,7 @@ export class RemoteSessionsService {
   }
 
   onAgentArchived(agentId: string): void {
+    this.controlServer.revokeAgentToken(agentId);
     this.codexDaemon.detachAgent(agentId);
     this.claudeAgentOverrides.delete(agentId);
     this.agentMetadataCache.delete(agentId);
@@ -668,6 +676,17 @@ export class RemoteSessionsService {
     agentId?: string;
     accountHome?: string;
   }): Promise<CodexPairingResult & { accountLabel: string | null }> {
+    if (!this.settings.codexRemoteControlEnabled) {
+      return {
+        ok: false,
+        pairingCode: null,
+        manualPairingCode: null,
+        environmentId: null,
+        expiresAt: null,
+        message: "Enable 'Remote Control for Codex' in Remote Sessions settings first.",
+        accountLabel: null,
+      };
+    }
     let targetHome = input.accountHome?.trim() || null;
     if (!targetHome && input.agentId) {
       targetHome = this.agents.get(input.agentId)?.accountHome ?? null;
@@ -820,6 +839,37 @@ export class RemoteSessionsService {
     message: Extract<WrapperToServerMessage, { type: "codex_prepare" }>,
     reply: (response: ServerToWrapperMessage) => void,
   ): Promise<void> {
+    if (typeof message.requestId !== "string" || message.requestId.length === 0) {
+      return;
+    }
+
+    if (!this.settings.codexSharedDaemonEnabled && !this.settings.codexRemoteControlEnabled) {
+      const reason = "Shared Codex daemon is disabled in Remote Sessions settings.";
+      this.log("warn", `[${message.agentId}] Rejecting codex_prepare: ${reason}`);
+      reply({
+        type: "codex_ready",
+        requestId: message.requestId,
+        socketPath: null,
+        fallbackReason: reason,
+      });
+      return;
+    }
+
+    if (
+      typeof message.codexHome !== "string" ||
+      message.codexHome.trim().length === 0 ||
+      !Array.isArray(message.processBoundEnvKeys) ||
+      !Array.isArray(message.args)
+    ) {
+      reply({
+        type: "codex_ready",
+        requestId: message.requestId,
+        socketPath: null,
+        fallbackReason: "Invalid Codex preparation request.",
+      });
+      return;
+    }
+
     const canonicalHome = await canonicalizeCodexHome(message.codexHome);
     if (looksLikeZeroSubHome(canonicalHome)) {
       this.zeroSubDetected = true;
