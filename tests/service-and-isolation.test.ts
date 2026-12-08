@@ -1069,7 +1069,8 @@ describe("Existing remote session discovery, hydration, and import", () => {
             const req = JSON.parse(payload) as { id: number; method: string };
             const result =
               req.method === "thread/list"
-                ? { data: [{ id: "codex-rc-1", cwd: repo, environments: [{ id: "env_1" }], updatedAt: 1 }] }
+                ? { data: [{ id: "codex-rc-1", cwd: repo, environments: [{ id: "env_1" }], updatedAt: 1 },
+                    { id: "archived-thread", cwd: repo, environments: [{ id: "env_1" }] }] }
                 : { data: [] };
             queueMicrotask(() => handlers.forEach((h) => h(JSON.stringify({ id: req.id, result }))));
           },
@@ -1080,7 +1081,19 @@ describe("Existing remote session discovery, hydration, and import", () => {
     services.push(service);
     service.setSettingsForTest({ codexSharedDaemonEnabled: true });
 
-    const result = await service.importRemoteSessionsNow();
+    const list = vi.fn(async (opts: any) => {
+      if (opts.subscribe) return { entries: [], subscription: { release: async () => {} } };
+      expect(opts.filter.includeArchived).toBe(true);
+      if (!opts.page.cursor) return { entries: [], pageInfo: { hasMore: true, nextCursor: "next" } };
+      return {
+        entries: [{ agent: { id: "archived", provider: "codex", archivedAt: "2026-12-01",
+          persistence: { nativeHandle: "archived-thread" } } }],
+        pageInfo: { hasMore: false, nextCursor: null },
+      };
+    });
+    const paseo = { agents: { list, subscribe: () => () => {},
+      ref: () => ({ refresh: async () => null, setMetadata: async () => {} }) } };
+    const result = await service.importRemoteSessionsNow(paseo as any);
     expect(daemonStarted).toBe(true);
     expect(result.importedCount).toBe(1);
     expect(importedCalls).toEqual([{ provider: "codex", sessionId: "codex-rc-1", cwd: repo }]);
