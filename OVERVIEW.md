@@ -32,15 +32,14 @@ Settings are stored per daemon host (`remote-sessions`) and default to off:
 | Enable Remote Control for Claude | Off | Attaches the Claude `stream-json` launch wrapper to interactive Claude Code sessions so Remote Control can be enabled automatically or toggled per session. |
 | Auto-enable for eligible Claude sessions | Off | Automatically activates Claude Remote Control after SDK startup on interactive non-background Claude sessions. |
 | Enable shared Codex daemon | Off | Connects compatible Paseo Codex sessions to one shared `codex app-server` daemon per canonical `CODEX_HOME`. |
-| Enable Remote Control for Codex | Off | Starts the shared Codex daemon with official Remote Control enabled (`codex remote-control start --json`) and unlocks short-lived pairing code generation in settings. |
-| Enable diagnostic logging | Off | Writes lifecycle diagnostics to Paseo plugin logs without recording tokens, pairing codes, or conversation text. |
+| Enable Remote Control for Codex | Off | Starts the shared Codex daemon with official Remote Control enabled (`codex remote-control start --json`). |
+| Enable diagnostic logging | Off | Writes lifecycle diagnostics to Paseo plugin logs without recording tokens or conversation text. |
 
 Interface contributions:
 
 - **Workspace row badge**: Displays a compact `Radio` badge on workspace rows for connected (green), connecting (blue), errored (red), and imported or disconnected remote sessions (muted).
-- **Workspace header button and popover**: Adds a status-colored `Radio` button to the header of workspaces with remote sessions. Opening the popover shows each session's provider, status, account, `claude.ai/code` URL (`Open in Claude` and `Copy URL`), live Claude `Enable/Disable Remote Control` toggle, Codex pairing code generator (`Generate pairing code` and `Copy code`), and a shortcut to plugin settings.
+- **Workspace header button and popover**: Adds a status-colored `Radio` button to the header of workspaces with remote sessions. Opening the popover shows each session's provider, status, account, `claude.ai/code` URL (`Open in Claude` and `Copy URL`), live Claude `Enable/Disable Remote Control` toggle, and a shortcut to plugin settings.
 - **Command Center**: Adds `Remote Sessions: Open in Claude`, `Remote Sessions: Toggle Claude Remote Control`, `Remote Sessions: Import Remote Sessions`, and `Remote Sessions: Settings`.
-- **Codex pairing**: Generates short-lived pairing codes via `codex remote-control pair --json` and shows them in memory only inside the workspace popover or settings screen.
 
 ## Data access and permissions
 
@@ -49,13 +48,13 @@ Remote Sessions runs on the daemon host with your user permissions, sends no tel
 - **External network connections**: Plugin code makes no direct external HTTP or WebSocket calls of its own. When you enable Remote Control for Claude or Codex, the official `claude` CLI connects to Anthropic's Remote Control service (`claude.ai`) and the official `codex` CLI/daemon connects to OpenAI's Remote Control relay using your existing CLI login. Prompts, tool inputs and outputs, and session titles synchronize with those official provider services under your provider account and organization terms. Opening a Claude Remote Control link launches its `https://claude.ai/code/...` URL in your system browser.
 - **Local commands executed on the daemon host** (spawned directly without a shell):
   - Standalone `node` running the plugin's launch wrapper around interactive `claude` and `codex` agent processes.
-  - `codex app-server daemon start`, `codex app-server daemon version`, `codex remote-control start --json`, `codex remote-control pair --json`, and (on Windows) `codex app-server proxy --sock <socket>` against each isolated `CODEX_HOME`.
+  - `codex app-server daemon start`, `codex app-server daemon version`, `codex remote-control start --json`, and (on Windows) `codex app-server proxy --sock <socket>` against each isolated `CODEX_HOME`.
   - `paseo agent import --provider <claude|codex> --cwd <dir> <sessionId> --json` when you trigger or enable remote session import.
 - **Files and local sockets on the daemon host**:
   - Reads `<claudeHome>/sessions/*.json` and bounded chunks of recent `<claudeHome>/projects/*/*.jsonl` files to detect `bridge-session` Remote Control metadata and working directories. Never reads `.credentials.json`, `auth.json`, or `*.key` files.
   - Checks `lstat`/`realpath` on `<codexHome>/app-server-daemon`, `app-server-control`, `installation_id`, and `packages`, and connects to `<codexHome>/app-server-control/app-server-control.sock` to bridge Codex JSON-RPC traffic and list active remote threads.
   - Writes the unminified launch wrapper (`launch-wrapper-<hash>.mjs`, mode `0600`) inside `<tmpdir>/paseo-remote-sessions/` (mode `0700`) and opens a per-instance local IPC endpoint (Windows Named Pipe or `0600` Unix socket in `<tmpdir>`) between the plugin server and active wrappers.
-  - Stores non-sensitive session badge metadata (`remoteSessions`) on Paseo agents and host settings (`remote-sessions`) through Paseo's plugin API. Access tokens, pairing codes, and conversation content are never logged or persisted by the plugin.
+  - Stores non-sensitive session badge metadata (`remoteSessions`) on Paseo agents and host settings (`remote-sessions`) through Paseo's plugin API. Access tokens and conversation content are never logged or persisted by the plugin.
 
 ## Limitations
 

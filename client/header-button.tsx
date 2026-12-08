@@ -20,7 +20,7 @@ import {
   type AgentRemoteState,
   type RemoteSessionStatus,
 } from "../shared/model";
-import { setAgentRemoteControlRpc, startCodexPairingRpc } from "../shared/rpc";
+import { setAgentRemoteControlRpc } from "../shared/rpc";
 import type { RemoteSessionsStore } from "./store";
 import { openExternal } from "./web";
 import { selectWorkspaceBadgeState } from "./workspace-badge";
@@ -101,7 +101,6 @@ function createHeaderIconComponent(store: RemoteSessionsStore) {
 interface SessionCardProps {
   state: AgentRemoteState;
   showDivider: boolean;
-  codexRemoteControlEnabled: boolean;
   theme: PluginTheme;
   close: () => void;
 }
@@ -109,18 +108,15 @@ interface SessionCardProps {
 function SessionCard({
   state,
   showDivider,
-  codexRemoteControlEnabled,
   theme,
   close,
 }: SessionCardProps) {
   const agentTitle = useAgent(state.agentId, (agent) => agent.title);
   const setAgentRemoteControl = useRpc(setAgentRemoteControlRpc);
-  const startCodexPairing = useRpc(startCodexPairingRpc);
 
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<"url" | "code" | null>(null);
-  const [pairingCode, setPairingCode] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
 
   const statusColor =
     state.status === "connected"
@@ -187,17 +183,6 @@ function SessionCard({
         fontSize: 11,
         lineHeight: 15,
       },
-      codeBox: {
-        paddingVertical: 8,
-        paddingHorizontal: 10,
-        borderRadius: 6,
-        backgroundColor: theme.colors.surface2,
-      },
-      codeText: {
-        color: theme.colors.foreground,
-        fontSize: 15,
-        fontWeight: "600" as const,
-      },
       buttonRow: {
         flexDirection: "row" as const,
         flexWrap: "wrap" as const,
@@ -232,12 +217,12 @@ function SessionCard({
     [theme, showDivider, statusColor],
   );
 
-  const handleCopy = async (value: string, key: "url" | "code") => {
+  const handleCopy = async (value: string) => {
     try {
       await copyText(value);
-      setCopiedKey(key);
+      setCopied(true);
       setTimeout(() => {
-        setCopiedKey((current) => (current === key ? null : current));
+        setCopied(false);
       }, 1800);
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : String(error));
@@ -257,28 +242,6 @@ function SessionCard({
         return;
       }
       setFeedback(result.message);
-    } catch (error) {
-      setFeedback(error instanceof Error ? error.message : String(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handlePairCodex = async () => {
-    setBusy(true);
-    setFeedback(null);
-    setPairingCode(null);
-    try {
-      const result = await startCodexPairing({
-        agentId: state.agentId,
-        accountHome: state.accountHome ?? undefined,
-      });
-      if (result.ok && (result.manualPairingCode || result.pairingCode)) {
-        setPairingCode(result.manualPairingCode ?? result.pairingCode ?? null);
-        setFeedback(result.message);
-      } else {
-        setFeedback(result.message ?? "Codex pairing failed.");
-      }
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : String(error));
     } finally {
@@ -325,105 +288,61 @@ function SessionCard({
       {state.error ? <Text style={styles.error}>{state.error}</Text> : null}
       {feedback ? <Text style={styles.meta}>{feedback}</Text> : null}
 
-      {pairingCode ? (
-        <View style={styles.codeBox}>
-          <Text selectable style={styles.codeText}>
-            {pairingCode}
-          </Text>
-        </View>
-      ) : null}
-
-      <View style={styles.actions}>
-        {state.provider === "claude" ? (
-          <>
-            {state.sessionUrl ? (
-              <View style={styles.buttonRow}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Open in Claude"
-                  style={styles.primaryButton}
-                  onPress={() => {
-                    void openExternal(state.sessionUrl!);
-                    close();
-                  }}
-                >
-                  <Text style={styles.primaryButtonText}>Open in Claude</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Copy Claude session URL"
-                  style={styles.button}
-                  onPress={() => {
-                    void handleCopy(state.sessionUrl!, "url");
-                  }}
-                >
-                  <Text style={styles.buttonText}>
-                    {copiedKey === "url" ? "Copied!" : "Copy URL"}
-                  </Text>
-                </Pressable>
-              </View>
-            ) : null}
-
-            {state.canToggle ? (
+      {state.provider === "claude" ? (
+        <View style={styles.actions}>
+          {state.sessionUrl ? (
+            <View style={styles.buttonRow}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={
-                  state.enabled
-                    ? "Disable Remote Control"
-                    : "Enable Remote Control"
-                }
-                disabled={busy}
+                accessibilityLabel="Open in Claude"
+                style={styles.primaryButton}
+                onPress={() => {
+                  void openExternal(state.sessionUrl!);
+                  close();
+                }}
+              >
+                <Text style={styles.primaryButtonText}>Open in Claude</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Copy Claude session URL"
                 style={styles.button}
                 onPress={() => {
-                  void handleToggleClaude(!state.enabled);
+                  void handleCopy(state.sessionUrl!);
                 }}
               >
                 <Text style={styles.buttonText}>
-                  {busy
-                    ? "Updating…"
-                    : state.enabled
-                      ? "Disable Remote Control"
-                      : "Enable Remote Control"}
+                  {copied ? "Copied!" : "Copy URL"}
                 </Text>
               </Pressable>
-            ) : null}
-          </>
-        ) : (
-          <>
-            {codexRemoteControlEnabled ? (
-              <View style={styles.buttonRow}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Generate Codex pairing code"
-                  disabled={busy}
-                  style={styles.button}
-                  onPress={() => {
-                    void handlePairCodex();
-                  }}
-                >
-                  <Text style={styles.buttonText}>
-                    {busy ? "Requesting code…" : "Generate pairing code"}
-                  </Text>
-                </Pressable>
-                {pairingCode ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Copy Codex pairing code"
-                    style={styles.button}
-                    onPress={() => {
-                      void handleCopy(pairingCode, "code");
-                    }}
-                  >
-                    <Text style={styles.buttonText}>
-                      {copiedKey === "code" ? "Copied!" : "Copy code"}
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            ) : null}
-          </>
-        )}
-      </View>
+            </View>
+          ) : null}
+
+          {state.canToggle ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                state.enabled
+                  ? "Disable Remote Control"
+                  : "Enable Remote Control"
+              }
+              disabled={busy}
+              style={styles.button}
+              onPress={() => {
+                void handleToggleClaude(!state.enabled);
+              }}
+            >
+              <Text style={styles.buttonText}>
+                {busy
+                  ? "Updating…"
+                  : state.enabled
+                    ? "Disable Remote Control"
+                    : "Enable Remote Control"}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -497,9 +416,6 @@ function createWorkspacePopoverComponent(
               key={session.agentId}
               state={session}
               showDivider={index > 0}
-              codexRemoteControlEnabled={
-                snapshot.settings.codexRemoteControlEnabled
-              }
               theme={theme}
               close={close}
             />

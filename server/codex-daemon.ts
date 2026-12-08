@@ -36,15 +36,6 @@ export interface CodexSocketPathCheck {
   warning: string | null;
 }
 
-export interface CodexPairingResult {
-  ok: boolean;
-  pairingCode: string | null;
-  manualPairingCode: string | null;
-  environmentId: string | null;
-  expiresAt: number | null;
-  message: string | null;
-}
-
 export function defaultCodexHome(): string {
   return path.resolve(path.join(os.homedir(), ".codex"));
 }
@@ -244,10 +235,6 @@ function asString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-function asNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -364,7 +351,26 @@ export class CodexDaemonManager {
     return work;
   }
 
-  async probeDaemon(codexHome: string): Promise<CodexDaemonAccountState> {
+  async prepareSession(input: {
+    codexHome: string;
+    codexSqliteHome?: string | null;
+    remoteControlEnabled: boolean;
+  }): Promise<CodexDaemonAccountState> {
+    if (input.remoteControlEnabled) {
+      const local = await this.probeDaemon(input.codexHome, input.codexSqliteHome);
+      if (local.status === "unsupported") return local;
+      if (local.running) {
+        // A local turn only needs the socket. Relay registration may still be in progress.
+        if (local.remoteControlStatus !== "connected") {
+          void this.ensureDaemon(input).catch((error) => this.onLog?.("warn", String(error)));
+        }
+        return local;
+      }
+    }
+    return this.ensureDaemon(input);
+  }
+
+  async probeDaemon(codexHome: string, sqliteHome?: string | null): Promise<CodexDaemonAccountState> {
     const canonicalHome = await canonicalizeCodexHome(codexHome);
     const key = codexAccountKey(canonicalHome, this.platform);
     const label = codexAccountLabel(canonicalHome, this.mainHome);
@@ -372,13 +378,14 @@ export class CodexDaemonManager {
     const isolation = await inspectCodexHomeIsolation(canonicalHome, this.mainHome, this.platform);
 
     const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: canonicalHome };
-    const versionResult = await this.runner(
+    if (sqliteHome) env.CODEX_SQLITE_HOME = sqliteHome;
+    const versionResult = isolation.isolated && !socketCheck.tooLong ? await this.runner(
       this.codexCommand,
       ["app-server", "daemon", "version"],
       { env, timeoutMs: 8_000 },
-    );
-    const parsed = parseLastJsonObject(versionResult.stdout);
-    const running = versionResult.code === 0 && parsed !== null;
+    ) : null;
+    const parsed = parseLastJsonObject(versionResult?.stdout ?? "");
+    const running = versionResult?.code === 0 && parsed?.status === "running";
     const prev = this.accounts.get(key);
 
     const state: CodexDaemonAccountState = {
@@ -393,7 +400,7 @@ export class CodexDaemonManager {
             : "disconnected"
           : "disabled",
       running,
-      remoteControlStatus: prev?.remoteControlStatus ?? null,
+      remoteControlStatus: running ? prev?.remoteControlStatus ?? null : null,
       serverName: prev?.serverName ?? null,
       environmentId: prev?.environmentId ?? null,
       socketPath: asString(parsed?.socketPath) ?? socketCheck.socketPath,
@@ -410,106 +417,6 @@ export class CodexDaemonManager {
     this.accounts.set(key, state);
     this.onChange?.();
     return state;
-  }
-
-  /**
-   * Starts a short-lived manual pairing flow via `codex remote-control pair --json`.
-   * Pairing codes are returned ephemerally and NEVER persisted or logged.
-   */
-  async startPairing(codexHome: string): Promise<CodexPairingResult> {
-    const canonicalHome = await canonicalizeCodexHome(codexHome);
-    const isolation = await inspectCodexHomeIsolation(canonicalHome, this.mainHome, this.platform);
-    if (!isolation.isolated) {
-      return {
-        ok: false,
-        pairingCode: null,
-        manualPairingCode: null,
-        environmentId: null,
-        expiresAt: null,
-        message: isolation.warning,
-      };
-    }
-
-    const socketCheck = checkCodexSocketPath(canonicalHome, this.platform);
-    if (socketCheck.tooLong) {
-      return {
-        ok: false,
-        pairingCode: null,
-        manualPairingCode: null,
-        environmentId: null,
-        expiresAt: null,
-        message: socketCheck.warning,
-      };
-    }
-
-    // Ensure the daemon with Remote Control is running before requesting a pairing code.
-    const daemonState = await this.ensureDaemon({
-      codexHome: canonicalHome,
-      remoteControlEnabled: true,
-    });
-    if (!daemonState.running) {
-      return {
-        ok: false,
-        pairingCode: null,
-        manualPairingCode: null,
-        environmentId: null,
-        expiresAt: null,
-        message: daemonState.error ?? "Shared Codex daemon is not running for this account.",
-      };
-    }
-
-    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: canonicalHome };
-    const result = await this.runner(
-      this.codexCommand,
-      ["remote-control", "pair", "--json"],
-      { env, timeoutMs: 40_000 },
-    );
-
-    if (result.timedOut) {
-      return {
-        ok: false,
-        pairingCode: null,
-        manualPairingCode: null,
-        environmentId: null,
-        expiresAt: null,
-        message: "Timed out waiting for Codex pairing code.",
-      };
-    }
-
-    const parsed = parseLastJsonObject(result.stdout);
-    if (result.code !== 0 || !parsed) {
-      const message = firstErrorLine(
-        result.stderr,
-        result.stdout,
-        "Codex remote-control pairing failed.",
-      );
-      return {
-        ok: false,
-        pairingCode: null,
-        manualPairingCode: null,
-        environmentId: null,
-        expiresAt: null,
-        message,
-      };
-    }
-
-    const pairing = asRecord(parsed.pairing) ?? parsed;
-    const pairingCode = asString(pairing.pairingCode ?? pairing.pairing_code);
-    const manualPairingCode = asString(pairing.manualPairingCode ?? pairing.manual_pairing_code);
-    const environmentId = asString(pairing.environmentId ?? pairing.environment_id);
-    const expiresAt = asNumber(pairing.expiresAt ?? pairing.expires_at);
-
-    return {
-      ok: Boolean(pairingCode || manualPairingCode),
-      pairingCode,
-      manualPairingCode,
-      environmentId,
-      expiresAt,
-      message:
-        pairingCode || manualPairingCode
-          ? "Short-lived pairing code generated. Enter it in the official Codex client."
-          : "Codex returned a pairing response without a code.",
-    };
   }
 
   private async ensureDaemonInner(
@@ -580,16 +487,15 @@ export class CodexDaemonManager {
 
     // First check if a compatible daemon is already running and reachable so we reuse it
     // without risking an unnecessary restart when active agents are attached.
-    const existingActiveCount = this.activeAgentsByAccount.get(key)?.size ?? 0;
     const prev = this.accounts.get(key);
-    if (prev?.running && !input.remoteControlEnabled) {
+    if (prev?.running && (!input.remoteControlEnabled || prev.remoteControlStatus === "connected")) {
       const probe = await this.runner(
         this.codexCommand,
         ["app-server", "daemon", "version"],
         { env, timeoutMs: 5_000 },
       );
       const parsedProbe = parseLastJsonObject(probe.stdout);
-      if (probe.code === 0 && parsedProbe) {
+      if (probe.code === 0 && parsedProbe?.status === "running") {
         return this.saveAccountState({
           ...prev,
           running: true,
@@ -604,17 +510,6 @@ export class CodexDaemonManager {
       }
     }
 
-    if (prev?.running && prev.status === "connected" && input.remoteControlEnabled && existingActiveCount > 0) {
-      const probe = await this.runner(
-        this.codexCommand,
-        ["app-server", "daemon", "version"],
-        { env, timeoutMs: 5_000 },
-      );
-      if (probe.code === 0) {
-        return prev;
-      }
-    }
-
     const args = input.remoteControlEnabled
       ? ["remote-control", "start", "--json"]
       : ["app-server", "daemon", "start"];
@@ -623,31 +518,7 @@ export class CodexDaemonManager {
     const result = await this.runner(this.codexCommand, args, { env, timeoutMs: 25_000 });
     const parsed = parseLastJsonObject(result.stdout);
 
-    if (result.timedOut) {
-      const error = "Timed out starting shared Codex daemon.";
-      return this.saveAccountState({
-        accountKey: key,
-        accountLabel: label,
-        accountHome: canonicalHome,
-        status: "error",
-        running: false,
-        remoteControlStatus: null,
-        serverName: null,
-        environmentId: null,
-        socketPath: socketCheck.socketPath,
-        socketPathBytes: socketCheck.byteLength,
-        socketPathTooLong: false,
-        managedCodexVersion: null,
-        appServerVersion: null,
-        cliVersion: null,
-        isolationWarning: null,
-        activeAgentIds: [...(this.activeAgentsByAccount.get(key) ?? [])],
-        error,
-        updatedAt: new Date().toISOString(),
-      });
-    }
-
-    if (result.code === 0 && !parsed && !input.remoteControlEnabled) {
+    if (!result.timedOut && result.code === 0 && !parsed && !input.remoteControlEnabled) {
       // `codex app-server daemon start` emits plain text, whereas `daemon version` emits JSON.
       const probe = await this.runner(
         this.codexCommand,
@@ -679,8 +550,8 @@ export class CodexDaemonManager {
       });
     }
 
-    if (result.code !== 0 || !parsed) {
-      const rawError = firstErrorLine(
+    if (result.timedOut || result.code !== 0 || !parsed) {
+      const rawError = result.timedOut ? "Timed out starting shared Codex daemon." : firstErrorLine(
         result.stderr,
         result.stdout,
         "Failed to start shared Codex daemon.",

@@ -108,7 +108,7 @@ describe("Codex directory isolation & Windows socket length guards", () => {
   });
 });
 
-describe("CodexDaemonManager reuse, multi-account isolation, and pairing", () => {
+describe("CodexDaemonManager reuse and multi-account isolation", () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
@@ -152,19 +152,6 @@ describe("CodexDaemonManager reuse, multi-account isolation, and pairing", () =>
           }),
         };
       }
-      if (args[0] === "remote-control" && args[1] === "pair") {
-        return {
-          code: 0,
-          stderr: "",
-          timedOut: false,
-          stdout: JSON.stringify({
-            pairingCode: "ephemeral-code",
-            manualPairingCode: "ABCD-EFGH",
-            environmentId: `env_${path.basename(codexHome)}`,
-            expiresAt: 1_900_000_000,
-          }),
-        };
-      }
       if (args[0] === "app-server" && args[1] === "daemon" && args[2] === "version") {
         return {
           code: 0,
@@ -196,6 +183,8 @@ describe("CodexDaemonManager reuse, multi-account isolation, and pairing", () =>
     expect(a2.socketPath).toBe(a1.socketPath);
     expect(calls.filter((c) => c.codexHome === a1.accountHome)).toHaveLength(1);
 
+    await manager.ensureDaemon({ codexHome: homeA, remoteControlEnabled: true });
+    expect(calls.at(-1)?.args).toEqual(["app-server", "daemon", "version"]);
     manager.attachAgent(a1.accountKey, "agent-a1");
     manager.attachAgent(a1.accountKey, "agent-a2");
 
@@ -209,11 +198,36 @@ describe("CodexDaemonManager reuse, multi-account isolation, and pairing", () =>
     expect(b1.running).toBe(true);
     expect(b1.socketPath).not.toBe(a1.socketPath);
     expect(b1.environmentId).toBe("env_b");
+  });
 
-    // Pairing returns ephemeral manual code
-    const pairing = await manager.startPairing(homeA);
-    expect(pairing.ok).toBe(true);
-    expect(pairing.manualPairingCode).toBe("ABCD-EFGH");
+  it("prepares a local session while relay registration is still pending", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "prs-prepare-"));
+    tempDirs.push(home);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const starting = new Promise<void>((resolve) => { started = resolve; });
+    const manager = new CodexDaemonManager({
+      mainHome: home,
+      runner: async (_command, args) => {
+        if (args[0] === "remote-control") {
+          started();
+          await pending;
+          return { code: null, timedOut: true, stdout: "", stderr: "" };
+        }
+        expect(args).toEqual(["app-server", "daemon", "version"]);
+        return { code: 0, timedOut: false, stdout: '{"status":"running"}', stderr: "" };
+      },
+    });
+    const input = { codexHome: home, remoteControlEnabled: true };
+    const registration = manager.ensureDaemon(input);
+    await starting;
+    try {
+      expect((await manager.prepareSession(input)).running).toBe(true);
+    } finally {
+      release();
+    }
+    expect(await registration).toMatchObject({ running: true, remoteControlStatus: "errored" });
   });
 
   it("handles plain-text daemon start output and preserves running local socket when remote-control relay errors", async () => {
@@ -392,7 +406,7 @@ describe("RemoteSessionsService hooks and ZeroSub compatibility", () => {
     expect(service.getSnapshot().agents["agent-failover"]?.workspaceId).toBe("ws-1");
   });
 
-  it("rejects codex_prepare over the control socket when shared Codex is disabled and rejects pairing when Codex Remote Control is disabled", async () => {
+  it("rejects codex_prepare over the control socket when shared Codex is disabled", async () => {
     const runnerCalls: Array<readonly string[]> = [];
     const codexDaemon = new CodexDaemonManager({
       platform: "linux",
@@ -407,12 +421,6 @@ describe("RemoteSessionsService hooks and ZeroSub compatibility", () => {
       materializeWrapper: async () => path.resolve("fake-wrapper.mjs"),
     });
     services.push(service);
-
-    // Pairing is rejected when codexRemoteControlEnabled is false.
-    const pairingDisabled = await service.startCodexPairing({});
-    expect(pairingDisabled.ok).toBe(false);
-    expect(pairingDisabled.message).toMatch(/Remote Control for Codex/i);
-    expect(runnerCalls).toHaveLength(0);
 
     // Enable shared Codex briefly to obtain an authenticated launch token, then disable it
     // before the wrapper sends codex_prepare.

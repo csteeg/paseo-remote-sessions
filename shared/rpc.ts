@@ -29,23 +29,6 @@ export const setAgentRemoteControlRpc = defineRpc({
   }),
 });
 
-export const startCodexPairingRpc = defineRpc({
-  name: "remote_sessions.codex.pair",
-  input: z.object({
-    agentId: z.string().optional(),
-    accountHome: z.string().optional(),
-  }),
-  output: z.object({
-    ok: z.boolean(),
-    pairingCode: z.string().nullable(),
-    manualPairingCode: z.string().nullable(),
-    environmentId: z.string().nullable(),
-    expiresAt: z.number().nullable(),
-    accountLabel: z.string().nullable(),
-    message: z.string().nullable(),
-  }),
-});
-
 export const importRemoteSessionsRpc = defineRpc({
   name: "remote_sessions.import.run",
   input: z.object({}).default({}),
