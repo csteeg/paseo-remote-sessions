@@ -1,6 +1,6 @@
 {
   "name": "paseo-remote-sessions",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Control Paseo Claude Code and Codex sessions from official Anthropic and OpenAI Remote Control apps on one shared runtime.",
   "license": "MIT",
   "private": true,
