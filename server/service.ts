@@ -1212,6 +1212,21 @@ export class RemoteSessionsService {
     return work;
   }
 
+  private async listAgentsForImport(): Promise<PaseoAgent[]> {
+    if (!this.paseo) throw new Error("Paseo agent list unavailable");
+    const agents: PaseoAgent[] = [];
+    let cursor: string | undefined;
+    do {
+      const result = await this.paseo.agents.list({
+        filter: { includeArchived: true, includeInternal: true, includeBackground: true },
+        page: { limit: 100, cursor },
+      });
+      agents.push(...result.entries.map((entry) => entry.agent));
+      cursor = result.pageInfo.hasMore ? result.pageInfo.nextCursor ?? undefined : undefined;
+    } while (cursor);
+    return agents;
+  }
+
   private async importRemoteSessionsInner(): Promise<{
     ok: boolean;
     importedCount: number;
@@ -1225,20 +1240,18 @@ export class RemoteSessionsService {
 
     try {
       const claudeHomes = this.getClaudeHomes();
-      const [activeClaudeRecords, transcriptClaudeSessions, agentListResult] = await Promise.all([
+      const [activeClaudeRecords, transcriptClaudeSessions, paseoAgents] = await Promise.all([
         readActiveClaudeSessionRecords(claudeHomes, this.isProcessAliveFn),
         discoverClaudeRemoteTranscripts(claudeHomes),
-        this.paseo ? this.paseo.agents.list().catch(() => null) : Promise.resolve(null),
+        this.listAgentsForImport(),
       ]);
 
-      const paseoAgents = agentListResult ? agentListResult.entries.map((e) => e.agent) : [];
       if (paseoAgents.length > 0) {
         await this.reconcilePaseoAgents(paseoAgents, activeClaudeRecords);
       }
 
       const knownHandles = new Set<string>();
       for (const agent of paseoAgents) {
-        if (agent.archivedAt) continue;
         const provider = normalizeRemoteProvider(agent.provider);
         if (!provider) continue;
         const sid = agent.persistence?.sessionId?.trim();
