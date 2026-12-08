@@ -16,7 +16,7 @@ It works standalone with default CLI sign-ins and interoperates cleanly with [Ze
 
 - **Single runtime, single context** — no duplicate provider processes, no extra LLM calls, no custom OAuth or account pool, and no Paseo fork.
 - **Claude Remote Control (native `stream-json`)** — activates Claude Code's native `remote_control` control request after SDK initialization, syncs the Paseo agent title (`name` + native `rename_session`), injects `--replay-user-messages` only when missing, deduplicates self-sent user replay echoes, surfaces the official `https://claude.ai/code/session_...` URL, and supports live enable/disable toggling without restarting Claude.
-- **Codex Remote Control (official shared App Server daemon)** — manages at most one shared `codex app-server` daemon per canonical `CODEX_HOME`, bridges Paseo's stdio provider to the daemon's official RFC 6455 WebSocket-over-Unix-socket control protocol (using `codex app-server proxy --sock` on Windows for Winsock `AF_UNIX`), syncs Paseo agent titles via `thread/name/set`, preserves per-agent configuration (falling back transparently if process-bound overrides are detected), and exposes official `codex remote-control pair` without ever persisting pairing codes.
+- **Codex Remote Control (official shared App Server daemon)** — manages at most one shared `codex app-server` daemon per canonical `CODEX_HOME`, bridges Paseo's stdio provider to the daemon's official RFC 6455 WebSocket-over-Unix-socket control protocol (using `codex app-server proxy --sock` on Windows for Winsock `AF_UNIX`), syncs Paseo agent titles via `thread/name/set` and preserves per-agent configuration (falling back transparently if process-bound overrides are detected).
 - **Import existing remote sessions** — manually or automatically discovers local Claude Remote Control transcripts (`bridge-session`) and active/remote-bound threads on isolated shared Codex daemons and imports them as normal Paseo chats.
 - **Disabled by default** — all six host-scoped remote settings default to **off**.
 - **ZeroSub-aware, not ZeroSub-dependent** — reads effective `CLAUDE_CONFIG_DIR`, `CLAUDE_SECURESTORAGE_CONFIG_DIR`, `CODEX_HOME`, and `CODEX_SQLITE_HOME` inside the wrapped process so plugin hook ordering never matters, and refuses to enable a shared Codex daemon on a non-isolated `CODEX_HOME`.
@@ -91,15 +91,15 @@ Open **Settings > Plugins > Remote Sessions** in Paseo. All remote capabilities 
 | `claudeRemoteControlEnabled` | `false` | Enables the Claude `stream-json` Remote Control wrapper for interactive Claude sessions. |
 | `claudeAutoEnable` | `false` | Automatically enables Claude Remote Control when an interactive Claude session starts. When `false`, you can still toggle it per session from the workspace header popover or Command Center (`Remote Sessions: Toggle Claude Remote Control`). |
 | `codexSharedDaemonEnabled` | `false` | Connects Paseo Codex agents to one shared Codex App Server daemon per canonical `CODEX_HOME`. |
-| `codexRemoteControlEnabled` | `false` | Enables Codex Remote Control on the shared Codex App Server daemon (`codex remote-control start --json`) and unlocks pairing code generation. |
-| `diagnosticLogging` | `false` | Emits concise technical lifecycle events to `paseo plugin logs paseo-remote-sessions` (never tokens, pairing codes, or conversation text). |
+| `codexRemoteControlEnabled` | `false` | Enables Codex Remote Control on the shared Codex App Server daemon (`codex remote-control start --json`). |
+| `diagnosticLogging` | `false` | Emits concise technical lifecycle events to `paseo plugin logs paseo-remote-sessions` (never tokens or conversation text). |
 
 ## UI & Per-Session Controls
 
 - **Sidebar overview icon (`WorkspaceRowBadge`)**: Displays a compact `Radio` icon badge on workspace rows in the sidebar overview when a Remote Control session is connected (green), connecting (blue), in error state (red), or an imported/disconnected remote session (muted).
-- **Workspace header button & popover (`addHeaderButton`)**: Shows a status-tinted `Radio` button in the workspace header whenever a workspace has active or imported remote sessions. Clicking it opens a popover with per-session status, account label, `claude.ai/code` URL (`Open in Claude` / `Copy URL`), live Claude Remote Control toggle, ephemeral Codex pairing code generation, and a shortcut to settings.
+- **Workspace header button & popover (`addHeaderButton`)**: Shows a status-tinted `Radio` button in the workspace header whenever a workspace has active or imported remote sessions. Clicking it opens a popover with per-session status, account label, `claude.ai/code` URL (`Open in Claude` / `Copy URL`), live Claude Remote Control toggle, and a shortcut to settings.
 - **Command Center (`Ctrl+K` / `Cmd+K`)**: Run `Remote Sessions: Open in Claude`, `Remote Sessions: Toggle Claude Remote Control`, `Remote Sessions: Import Remote Sessions`, or `Remote Sessions: Settings`.
-- **Settings > Plugins > Remote Sessions**: Configure Claude and Codex toggles, enable automatic `Import remote sessions` (or run `Import now`), inspect shared Codex daemon status per account, and generate short-lived Codex Remote Control pairing codes.
+- **Settings > Plugins > Remote Sessions**: Configure Claude and Codex toggles, enable automatic `Import remote sessions` (or run `Import now`) and inspect shared Codex daemon status per account.
 - **Automatic title sync**: Paseo agent titles (both initial/auto-generated titles and manual renames) are synced live to Claude (`remote_control` `name` + `rename_session`) and Codex (`thread/name/set`). Paseo's public plugin `PaseoAgentHandle` does not currently expose a `setTitle` method, so renaming a session inside remote provider apps is not synced back into Paseo.
 
 ## ZeroSub Compatibility & Upstream Isolation Patch
@@ -136,7 +136,7 @@ Against `codex-cli 0.172.0` on a shared App Server daemon:
 ## Security & Privacy
 
 - **External provider connections:** When you enable Remote Control, Claude Code connects to Anthropic's Remote Control service (`claude.ai`) and Codex connects to OpenAI's Remote Control relay using your existing CLI login. Prompts, replies, and session state synchronize with the official provider apps according to your provider account and organization policies.
-- **No secret logging or storage:** Access tokens, refresh tokens, `auth.json` / `.credentials.json`, pairing codes, full prompts, and sensitive tool I/O are never logged or persisted to disk by this plugin. Codex manual pairing codes are returned transiently to the requesting Paseo UI session only.
+- **No secret logging or storage:** Access tokens, refresh tokens, `auth.json` / `.credentials.json`, full prompts, and sensitive tool I/O are never logged or persisted to disk by this plugin.
 - **Inspectable launch wrapper & local IPC security:** The launch wrapper source in `server/wrapper/*.ts` is bundled unminified (`minify: false`) into `server/generated/wrapper-source.ts` via `scripts/build-wrapper.mjs` and materialized with `0700`/`0600` permissions in `<tmpdir>/paseo-remote-sessions/`. On POSIX systems, the wrapper IPC socket uses `chmod 0600`; on Windows, a per-instance random named pipe is created inside the current user session.
 
 ## Known Limitations & Troubleshooting

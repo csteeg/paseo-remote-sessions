@@ -226,6 +226,8 @@ export async function runCodexBridgeProcess(options: RunCodexBridgeOptions): Pro
   let desiredTitle: string | null = options.initialTitle?.trim() || null;
   let lastSentTitle: string | null = null;
   const threadRequestIds = new Set<string>();
+  const unattachedListIds = new Set<string>();
+  let attached = false;
   const pendingRenameIds = new Set<string>();
 
   const maybeSyncCodexTitle = () => {
@@ -278,6 +280,9 @@ export async function runCodexBridgeProcess(options: RunCodexBridgeOptions): Pro
           activeThreadId = resumedId;
         }
       }
+      if (!attached && msg.method === "thread/loaded/list" && msg.id !== undefined) {
+        unattachedListIds.add(String(msg.id));
+      }
     } catch {
       // ignore non-JSON
     }
@@ -313,10 +318,16 @@ export async function runCodexBridgeProcess(options: RunCodexBridgeOptions): Pro
         try {
           const msg = JSON.parse(trimmed) as {
             id?: string | number;
-            result?: { thread?: { id?: string } };
+            result?: { thread?: { id?: string }; data?: unknown[]; nextCursor?: string | null };
           };
           if (msg.id !== undefined) {
             const key = String(msg.id);
+            // Paseo skips resume for listed threads, but a fresh socket has no thread subscription.
+            if (unattachedListIds.delete(key) && Array.isArray(msg.result?.data)) {
+              msg.result.data = [];
+              msg.result.nextCursor = null;
+              text = JSON.stringify(msg);
+            }
             if (pendingRenameIds.has(key)) {
               pendingRenameIds.delete(key);
               return;
@@ -325,6 +336,7 @@ export async function runCodexBridgeProcess(options: RunCodexBridgeOptions): Pro
               threadRequestIds.delete(key);
               const threadId = msg.result?.thread?.id;
               if (typeof threadId === "string" && threadId.length > 0) {
+                attached = true;
                 activeThreadId = threadId;
                 maybeSyncCodexTitle();
               }

@@ -13,7 +13,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { REMOTE_STATUS_LABELS, type RemoteSessionsSnapshot } from "../shared/model";
-import { importRemoteSessionsRpc, startCodexPairingRpc } from "../shared/rpc";
+import { importRemoteSessionsRpc } from "../shared/rpc";
 import {
   remoteSessionsSettings,
   type RemoteSessionsSettings,
@@ -24,23 +24,13 @@ interface SettingsScreenProps extends PluginSurfaceProps {
   store: RemoteSessionsStore;
 }
 
-interface EphemeralPairing {
-  code: string;
-  accountLabel: string | null;
-  expiresAt: number | null;
-}
-
 export function RemoteSessionsSettingsScreen({
   theme,
   store,
 }: SettingsScreenProps) {
   const settings = useSettings(remoteSessionsSettings);
-  const startCodexPairing = useRpc(startCodexPairingRpc);
   const runImportRemoteSessions = useRpc(importRemoteSessionsRpc);
   const [snapshot, setSnapshot] = useState<RemoteSessionsSnapshot>(() => store.getSnapshot());
-  const [pairingBusy, setPairingBusy] = useState(false);
-  const [pairingError, setPairingError] = useState<string | null>(null);
-  const [ephemeralPairing, setEphemeralPairing] = useState<EphemeralPairing | null>(null);
   const [importBusy, setImportBusy] = useState(false);
   const [importFeedback, setImportFeedback] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
@@ -64,21 +54,6 @@ export function RemoteSessionsSettingsScreen({
         color: theme.colors.statusDanger,
         fontSize: 13,
         lineHeight: 18,
-      },
-      codeBox: {
-        paddingVertical: 8,
-        paddingHorizontal: 12,
-        borderRadius: 8,
-        backgroundColor: theme.colors.surface2,
-      },
-      codeText: {
-        color: theme.colors.foreground,
-        fontSize: 16,
-        fontWeight: "600" as const,
-      },
-      valueText: {
-        color: theme.colors.foreground,
-        fontSize: 13,
       },
     }),
     [theme],
@@ -121,28 +96,6 @@ export function RemoteSessionsSettingsScreen({
     nextValue: RemoteSessionsSettings[K],
   ) => {
     void settings.save({ ...values, [key]: nextValue }, settings.revision);
-  };
-
-  const handlePair = async (accountHome?: string) => {
-    setPairingBusy(true);
-    setPairingError(null);
-    setEphemeralPairing(null);
-    try {
-      const result = await startCodexPairing(accountHome ? { accountHome } : {});
-      if (result.ok && (result.manualPairingCode || result.pairingCode)) {
-        setEphemeralPairing({
-          code: result.manualPairingCode ?? result.pairingCode ?? "",
-          accountLabel: result.accountLabel,
-          expiresAt: result.expiresAt,
-        });
-      } else {
-        setPairingError(result.message ?? "Could not generate a Codex pairing code.");
-      }
-    } catch (error) {
-      setPairingError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setPairingBusy(false);
-    }
   };
 
   const handleImportNow = async () => {
@@ -235,36 +188,6 @@ export function RemoteSessionsSettingsScreen({
             disabled={settings.saving}
             onValueChange={(next) => updateFlag("codexRemoteControlEnabled", next)}
           />
-          {values.codexRemoteControlEnabled ? (
-            <SettingsAction
-              label="Pair Codex Remote Control"
-              hint="Generates a short-lived pairing code for the default Codex account. Codes are never persisted or logged."
-              actionLabel={pairingBusy ? "Pairing…" : "Generate code"}
-              disabled={pairingBusy}
-              onPress={() => {
-                void handlePair();
-              }}
-            />
-          ) : null}
-          {ephemeralPairing ? (
-            <SettingsRow
-              label={`Pairing code${ephemeralPairing.accountLabel ? ` (${ephemeralPairing.accountLabel})` : ""}`}
-              hint={
-                ephemeralPairing.expiresAt
-                  ? `Expires at ${new Date(ephemeralPairing.expiresAt * 1000).toLocaleTimeString()}`
-                  : "Short-lived code — shown in memory only."
-              }
-            >
-              <View style={styles.codeBox}>
-                <Text selectable style={styles.codeText}>
-                  {ephemeralPairing.code}
-                </Text>
-              </View>
-            </SettingsRow>
-          ) : null}
-          {pairingError ? (
-            <SettingsRow label="Pairing failed" error={pairingError} />
-          ) : null}
         </SettingsCard>
       </SettingsSection>
 
@@ -287,7 +210,7 @@ export function RemoteSessionsSettingsScreen({
         <SettingsCard>
           <SettingsSwitch
             label="Enable diagnostic logging"
-            hint="Logs lifecycle events to Paseo plugin logs without recording tokens, pairing codes, or conversation text."
+            hint="Logs lifecycle events to Paseo plugin logs without recording tokens or conversation text."
             value={values.diagnosticLogging}
             disabled={settings.saving}
             onValueChange={(next) => updateFlag("diagnosticLogging", next)}

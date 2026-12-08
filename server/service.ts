@@ -26,7 +26,6 @@ import {
   codexAccountLabel,
   CodexDaemonManager,
   defaultCodexHome,
-  type CodexPairingResult,
 } from "./codex-daemon";
 import { WrapperControlServer } from "./control-server";
 import {
@@ -672,31 +671,6 @@ export class RemoteSessionsService {
     };
   }
 
-  async startCodexPairing(input: {
-    agentId?: string;
-    accountHome?: string;
-  }): Promise<CodexPairingResult & { accountLabel: string | null }> {
-    if (!this.settings.codexRemoteControlEnabled) {
-      return {
-        ok: false,
-        pairingCode: null,
-        manualPairingCode: null,
-        environmentId: null,
-        expiresAt: null,
-        message: "Enable 'Remote Control for Codex' in Remote Sessions settings first.",
-        accountLabel: null,
-      };
-    }
-    let targetHome = input.accountHome?.trim() || null;
-    if (!targetHome && input.agentId) {
-      targetHome = this.agents.get(input.agentId)?.accountHome ?? null;
-    }
-    const resolvedHome = targetHome ? path.resolve(targetHome) : defaultCodexHome();
-    const label = codexAccountLabel(resolvedHome);
-    const result = await this.codexDaemon.startPairing(resolvedHome);
-    return { ...result, accountLabel: label };
-  }
-
   async refreshState(agentId?: string): Promise<RemoteSessionsSnapshot> {
     if (agentId) {
       const existing = this.agents.get(agentId);
@@ -908,7 +882,7 @@ export class RemoteSessionsService {
       return;
     }
 
-    const daemonState = await this.codexDaemon.ensureDaemon({
+    const daemonState = await this.codexDaemon.prepareSession({
       codexHome: canonicalHome,
       codexSqliteHome: message.codexSqliteHome,
       remoteControlEnabled: this.settings.codexRemoteControlEnabled,

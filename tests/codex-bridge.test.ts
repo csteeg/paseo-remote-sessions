@@ -37,6 +37,7 @@ async function startFakeCodexDaemon(socketPath: string): Promise<{
   let activeConnections = 0;
   let totalConnections = 0;
   let threadSeq = 0;
+  const loadedThreads = new Set<string>();
 
   const server = net.createServer((socket) => {
     activeConnections++;
@@ -110,8 +111,19 @@ async function startFakeCodexDaemon(socketPath: string): Promise<{
               }),
             ),
           );
+        } else if (msg.method === "thread/loaded/list") {
+          socket.write(encodeServerTextFrame(JSON.stringify({
+            id: msg.id, result: { data: [...loadedThreads], nextCursor: null },
+          })));
+        } else if (msg.method === "thread/resume") {
+          const threadId = String(msg.params?.threadId);
+          ownedThreads.add(threadId);
+          socket.write(encodeServerTextFrame(JSON.stringify({
+            id: msg.id, result: { thread: { id: threadId } },
+          })));
         } else if (msg.method === "thread/start") {
           const threadId = `thr_${++threadSeq}`;
+          loadedThreads.add(threadId);
           ownedThreads.add(threadId);
           socket.write(
             encodeServerTextFrame(
@@ -140,6 +152,7 @@ async function startFakeCodexDaemon(socketPath: string): Promise<{
             ),
           );
           // Echo a UTF-8 notification scoped strictly to this connection's thread.
+          if (!ownedThreads.has(threadId)) continue;
           socket.write(
             encodeServerTextFrame(
               JSON.stringify({
@@ -155,6 +168,9 @@ async function startFakeCodexDaemon(socketPath: string): Promise<{
               }),
             ),
           );
+          socket.write(encodeServerTextFrame(JSON.stringify({
+            method: "turn/completed", params: { threadId, turn: { id: `turn_${threadId}_1`, status: "completed" } },
+          })));
         }
       }
     });
@@ -310,10 +326,35 @@ describe("Codex UnixWebSocketClient & shared daemon bridge", () => {
         ((itemNotif.params as Record<string, unknown>).item as Record<string, unknown>).text,
       ).toContain("✅");
 
+      const resumed = spawnBridge("codex-agent-a");
+      try {
+        const replies = readJsonLines(resumed);
+        const send = (request: object) => resumed.stdin!.write(JSON.stringify(request) + "\n");
+        send({ id: 1, method: "initialize", params: {} });
+        await waitForCount(replies, 1);
+        send({ method: "initialized" });
+        send({ id: 2, method: "thread/loaded/list", params: {} });
+        await waitForCount(replies, 2);
+        expect(replies[1]!.result).toEqual({ data: [], nextCursor: null });
+        send({ id: 3, method: "thread/resume", params: { threadId: threadA } });
+        await waitForCount(replies, 3);
+        send({ id: 4, method: "turn/start", params: { threadId: threadA } });
+        await waitForCount(replies, 6);
+        expect(replies[4]).toMatchObject({ method: "item/completed", params: { threadId: threadA } });
+        expect(replies[5]).toMatchObject({ method: "turn/completed", params: { threadId: threadA } });
+        send({ id: 5, method: "thread/loaded/list", params: {} });
+        await waitForCount(replies, 7);
+        expect(replies[6]!.result).toEqual({ data: [threadA, threadB].sort(), nextCursor: null });
+      } finally {
+        resumed.stdin!.end();
+      }
+
       clientB.stdin!.end();
       const exitB = await new Promise<number | null>((resolve) => clientB.once("close", resolve));
       expect(exitB).toBe(0);
     } finally {
+      clientA.stdin!.end();
+      clientB.stdin!.end();
       await daemon.close();
     }
   });

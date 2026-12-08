@@ -4,7 +4,6 @@ import {
   importRemoteSessionsRpc,
   refreshStateRpc,
   setAgentRemoteControlRpc,
-  startCodexPairingRpc,
   stateWatchSubscription,
 } from "./shared/rpc";
 import { remoteSessionsSettings } from "./shared/settings";
@@ -57,11 +56,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(setAgentRemoteControlRpc, async ({ agentId, enabled }, { paseo }) => {
     service.attachPaseo(paseo);
     return service.setAgentRemoteControl(agentId, enabled, paseo);
-  });
-
-  server.handle(startCodexPairingRpc, async ({ agentId, accountHome }, { paseo }) => {
-    service.attachPaseo(paseo);
-    return service.startCodexPairing({ agentId, accountHome });
   });
 
   server.handle(importRemoteSessionsRpc, async (_input, { paseo }) => {
