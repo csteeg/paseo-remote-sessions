@@ -6,7 +6,6 @@ import type {
   PluginSessionOpenRequest,
   PluginSettingsState,
 } from "@getpaseo/plugin/server";
-import type { PaseoAgent } from "@getpaseo/client";
 import {
   AGENT_METADATA_KEY,
   type AgentRemoteState,
@@ -52,6 +51,9 @@ import {
   type ServerToWrapperMessage,
   type WrapperToServerMessage,
 } from "./wrapper/protocol";
+
+// Managed installs resolve the plugin SDK but not its transitive @getpaseo/client package.
+type PaseoAgent = Awaited<ReturnType<PluginHookContext["paseo"]["agents"]["list"]>>["entries"][number]["agent"];
 
 export interface RemoteSessionsServiceOptions {
   codexDaemon?: CodexDaemonManager;
