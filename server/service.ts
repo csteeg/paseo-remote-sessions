@@ -254,6 +254,31 @@ export class RemoteSessionsService {
     await this.controlServer.stop();
   }
 
+  /**
+   * Maps a provider id to the built-in provider it runs on. Custom providers declared in the
+   * daemon config with `extends: "claude"` (for example a second Claude account with its own
+   * CLAUDE_CONFIG_DIR) resolve to "claude".
+   */
+  private async resolveRemoteProvider(providerId: string): Promise<RemoteProvider | null> {
+    if (providerId === "claude" || providerId === "codex") return providerId;
+    if (!this.paseo) return null;
+    try {
+      const { config } = await this.paseo.config.get();
+      const visited = new Set<string>();
+      let current = providerId;
+      while (!visited.has(current)) {
+        visited.add(current);
+        const entry = config.providers[current];
+        if (!entry || !("extends" in entry) || typeof entry.extends !== "string") return null;
+        if (entry.extends === "claude" || entry.extends === "codex") return entry.extends;
+        current = entry.extends;
+      }
+    } catch (error) {
+      this.log("warn", `Could not resolve provider "${providerId}": ${String(error)}`);
+    }
+    return null;
+  }
+
   attachPaseo(paseo: PluginHookContext["paseo"]): void {
     this.paseo = paseo;
     if (this.attachedPaseo === paseo) return;
@@ -401,7 +426,8 @@ export class RemoteSessionsService {
       this.agentTitles.set(request.agentId, request.title.trim());
     }
 
-    if (request.provider !== "claude" && request.provider !== "codex") {
+    const provider = await this.resolveRemoteProvider(request.provider);
+    if (!provider) {
       return undefined;
     }
 
@@ -429,17 +455,17 @@ export class RemoteSessionsService {
       return undefined;
     }
 
-    const isClaude = request.provider === "claude";
-    const isCodex = request.provider === "codex";
+    const isClaude = provider === "claude";
+    const isCodex = provider === "codex";
     const pendingImported =
       request.reason === "import"
-        ? this.importingCandidatesByCwd.get(`${request.provider}\0${path.resolve(request.cwd)}`)
+        ? this.importingCandidatesByCwd.get(`${provider}\0${path.resolve(request.cwd)}`)
         : undefined;
 
     if (isClaude && !this.settings.claudeRemoteControlEnabled) {
       if (pendingImported) {
         this.setAgentState(
-          this.createBaseAgentState(request.agentId, request.provider, {
+          this.createBaseAgentState(request.agentId, provider, {
             workspaceId: request.workspaceId ?? null,
             status: "disconnected",
             enabled: false,
@@ -461,7 +487,7 @@ export class RemoteSessionsService {
     ) {
       if (pendingImported) {
         this.setAgentState(
-          this.createBaseAgentState(request.agentId, request.provider, {
+          this.createBaseAgentState(request.agentId, provider, {
             workspaceId: request.workspaceId ?? null,
             status: "disconnected",
             enabled: false,
@@ -479,7 +505,7 @@ export class RemoteSessionsService {
 
     if (!this.nodePath || !this.wrapperScriptPath) {
       this.setAgentState(
-        this.createBaseAgentState(request.agentId, request.provider, {
+        this.createBaseAgentState(request.agentId, provider, {
           workspaceId: request.workspaceId ?? null,
           status: "unsupported",
           enabled: false,
@@ -496,7 +522,7 @@ export class RemoteSessionsService {
       this.claudeAgentOverrides.set(request.agentId, true);
     }
 
-    const wrap = this.buildLaunchWrap(request.agentId, request.provider);
+    const wrap = this.buildLaunchWrap(request.agentId, provider);
 
     // Paseo allows at most one distinct launch wrap per open. Never silently overwrite
     // another plugin's wrap.
@@ -505,7 +531,7 @@ export class RemoteSessionsService {
         "Another plugin already registered a launch wrap for this agent; Remote Sessions will not overwrite it.";
       this.log("warn", `[${request.agentId}] ${warning}`);
       this.setAgentState(
-        this.createBaseAgentState(request.agentId, request.provider, {
+        this.createBaseAgentState(request.agentId, provider, {
           workspaceId: request.workspaceId ?? null,
           status: "unsupported",
           enabled: false,
@@ -521,7 +547,7 @@ export class RemoteSessionsService {
       (this.claudeAgentOverrides.get(request.agentId) ?? this.settings.claudeAutoEnable);
     const existing = this.agents.get(request.agentId);
 
-    const initialState = this.createBaseAgentState(request.agentId, request.provider, {
+    const initialState = this.createBaseAgentState(request.agentId, provider, {
       workspaceId: request.workspaceId ?? existing?.workspaceId ?? null,
       status: isClaude ? (autoEnableClaude ? "connecting" : "disabled") : "connecting",
       enabled: isClaude ? autoEnableClaude : true,
@@ -547,7 +573,7 @@ export class RemoteSessionsService {
     });
     this.setAgentState(initialState);
 
-    const controlToken = this.controlServer.issueAgentToken(request.agentId, request.provider);
+    const controlToken = this.controlServer.issueAgentToken(request.agentId, provider);
     return {
       ...request,
       env: {
