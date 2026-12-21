@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
 import type { RemoteSessionStatus } from "../../shared/model";
 import { UnixWebSocketClient } from "./codex-ws";
@@ -111,22 +111,16 @@ export function spawnTransparentFallback(
   command: string,
   args: readonly string[],
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-  const child = spawn(command, [...args], {
+  const child = spawnProcess(command, [...args], {
     cwd: process.cwd(),
     env: process.env,
     stdio: "inherit",
-    shell: false,
-    windowsHide: true,
   });
 
   let exited = false;
   const forwardSignal = (signal: NodeJS.Signals) => {
     if (exited) return;
-    try {
-      child.kill(signal);
-    } catch {
-      // ignore
-    }
+    void terminateProcess(child, signal).catch(() => {});
   };
   const onSigTerm = () => forwardSignal("SIGTERM");
   const onSigInt = () => forwardSignal("SIGINT");

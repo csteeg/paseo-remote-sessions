@@ -1,4 +1,5 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
 import type { RemoteSessionStatus } from "../../shared/model";
 import { hasFlag, JsonLineSplitter } from "./protocol";
@@ -470,12 +471,10 @@ export function runClaudeWrappedProcess(options: RunClaudeProxyOptions): Promise
     options.onLog?.("debug", "Added --replay-user-messages to Claude CLI args");
   }
 
-  const child: ChildProcessWithoutNullStreams = spawn(options.command, spawnArgs, {
+  const child: ChildProcessWithoutNullStreams = spawnProcess(options.command, spawnArgs, {
     cwd: process.cwd(),
     env: process.env,
-    stdio: ["pipe", "pipe", "pipe"],
-    shell: false,
-    windowsHide: true,
+    stdio: "pipe",
   });
 
   const stdinSplitter = new JsonLineSplitter();
@@ -551,18 +550,10 @@ export function runClaudeWrappedProcess(options: RunClaudeProxyOptions): Promise
     } catch {
       // ignore
     }
-    try {
-      child.kill(signal);
-    } catch {
-      // ignore
-    }
+    void terminateProcess(child, signal).catch(() => {});
     const forceTimer = setTimeout(() => {
       if (childExited) return;
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+      void terminateProcess(child, "SIGKILL").catch(() => {});
     }, 3_000);
     forceTimer.unref?.();
   };

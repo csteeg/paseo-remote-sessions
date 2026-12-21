@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import { lstat, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -152,27 +152,19 @@ export function defaultCodexCommandRunner(
     let timedOut = false;
     let settled = false;
 
-    const child = spawn(command, [...args], {
+    const child = spawnProcess(command, [...args], {
       env: options.env,
-      stdio: ["ignore", "pipe", "pipe"],
-      shell: false,
-      windowsHide: true,
+      stdio: "pipe",
     });
+    child.stdin.on("error", () => {});
+    child.stdin.end();
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
+      void terminateProcess(child, "SIGTERM").catch(() => {});
       setTimeout(() => {
         if (!settled) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
+          void terminateProcess(child, "SIGKILL").catch(() => {});
         }
       }, 2_000).unref?.();
     }, options.timeoutMs);
