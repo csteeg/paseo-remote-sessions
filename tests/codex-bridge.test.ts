@@ -1,12 +1,15 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ensureMaterializedWrapperScript } from "../server/node-runtime";
-import { checkCodexLaunchCompatibility } from "../server/wrapper/codex-bridge";
+import {
+  checkCodexLaunchCompatibility,
+  spawnTransparentFallback,
+} from "../server/wrapper/codex-bridge";
 import { UnixWebSocketClient } from "../server/wrapper/codex-ws";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -208,6 +211,33 @@ describe("checkCodexLaunchCompatibility", () => {
         .compatible,
     ).toBe(false);
   });
+});
+
+describe("spawnTransparentFallback", () => {
+  it.skipIf(process.platform !== "win32")(
+    "starts an npm-style .cmd shim on Windows and passes its arguments through",
+    async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "prs-cmd-shim-"));
+      try {
+        const outPath = path.join(dir, "args.json");
+        const script = path.join(dir, "echo-args.js");
+        await writeFile(
+          script,
+          "require('fs').writeFileSync(process.argv[2], JSON.stringify(process.argv.slice(3)));process.exit(7);",
+        );
+        const shim = path.join(dir, "fake cli.cmd");
+        await writeFile(shim, `@"${process.execPath}" "${script}" "${outPath}" %*\r\n`);
+
+        const args = ["plain", "with space", "a&b|c", "100%", 'say "hi"', "caret^"];
+        const result = await spawnTransparentFallback(shim, args);
+
+        expect(result.code).toBe(7);
+        expect(JSON.parse(await readFile(outPath, "utf8"))).toEqual(args);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("Codex UnixWebSocketClient & shared daemon bridge", () => {

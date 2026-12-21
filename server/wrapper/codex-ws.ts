@@ -1,7 +1,8 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import net from "node:net";
+import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const OPCODE_CONTINUATION = 0x0;
@@ -65,14 +66,12 @@ function createDirectSocketTransport(socketPath: string): RawTransport {
 }
 
 function createWindowsProxyTransport(codexCommand: string, socketPath: string): RawTransport {
-  const child: ChildProcessWithoutNullStreams = spawn(
+  const child: ChildProcessWithoutNullStreams = spawnProcess(
     codexCommand,
     ["app-server", "proxy", "--sock", socketPath],
     {
       env: process.env,
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: false,
-      windowsHide: true,
+      stdio: "pipe",
     },
   );
   let stderr = "";
@@ -90,10 +89,8 @@ function createWindowsProxyTransport(codexCommand: string, socketPath: string): 
     } catch {
       // ignore
     }
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // ignore
+    if (child.exitCode === null && child.signalCode === null) {
+      void terminateProcess(child, "SIGTERM").catch(() => {});
     }
   };
 
